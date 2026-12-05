@@ -845,7 +845,14 @@ class TestAv1GetBatchFastPath:
             [35, 5, 35, -1, 0],
         ]
 
-        with metalcv.VideoReader(str(av1_multigop_120f_path), device="numpy") as vr:
+        try:
+            vr = metalcv.VideoReader(str(av1_multigop_120f_path), device="numpy")
+        except RuntimeError as exc:
+            if "-12906" in str(exc):
+                pytest.skip(f"No VideoToolbox AV1 decoder available on this host/VM: {exc}")
+            raise
+
+        with vr:
             assert len(vr) == 120
             for indices in cases:
                 batch = vr.get_batch(indices)

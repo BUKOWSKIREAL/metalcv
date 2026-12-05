@@ -105,8 +105,14 @@ class TestVideoReaderMultiCodec:
         ],
     )
     def test_av1_mp4_frame_exact(self, av1_mp4_path: Path, indices: list[int]):
-        """Verify native Apple Silicon hardware AV1 decode on av01 MP4."""
-        with metalcv.VideoReader(str(av1_mp4_path), device="numpy") as vr:
+        """Verify native Apple Silicon AV1 decode on av01 MP4."""
+        try:
+            vr = metalcv.VideoReader(str(av1_mp4_path), device="numpy")
+        except RuntimeError as exc:
+            if "-12906" in str(exc):
+                pytest.skip(f"No VideoToolbox AV1 decoder available on this host/VM: {exc}")
+            raise
+        with vr:
             assert len(vr) == 60
             batch = vr.get_batch(indices)
             assert batch.shape == (len(indices), 360, 640, 3)

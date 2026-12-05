@@ -17,8 +17,9 @@ namespace metalcv {
 void init_videotoolbox_once() {
     static std::once_flag s_vt_init_flag;
     std::call_once(s_vt_init_flag, []() {
-        // Unlocks Apple's supplemental hardware VP9 VideoToolbox decoder on macOS.
+        // Unlock Apple's supplemental VideoToolbox decoders (VP9 and AV1) on macOS.
         VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_VP9);
+        VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_AV1);
     });
 }
 

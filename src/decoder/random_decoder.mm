@@ -436,6 +436,19 @@ struct RandomAccessDecoder::Impl {
                 &new_session);
 
             if (status != noErr || new_session == nullptr) {
+                // Retry once with default decoder specification (allows supplemental/software
+                // decoders on VMs or M1/M2 hosts where hardware-preferred spec fails).
+                new_session = nullptr;
+                status = VTDecompressionSessionCreate(
+                    kCFAllocatorDefault,
+                    fmt_desc,
+                    nullptr,
+                    (__bridge CFDictionaryRef)dst_attrs,
+                    &cb_rec,
+                    &new_session);
+            }
+
+            if (status != noErr || new_session == nullptr) {
                 set_error("VTDecompressionSessionCreate failed with OSStatus " +
                           std::to_string(static_cast<int>(status)));
                 return false;

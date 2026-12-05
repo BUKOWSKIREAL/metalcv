@@ -729,6 +729,16 @@ struct StreamDecoder::Impl {
                 &cb_rec,
                 &sess);
             if (st != noErr || sess == nullptr) {
+                sess = nullptr;
+                st = VTDecompressionSessionCreate(
+                    kCFAllocatorDefault,
+                    fmt_desc,
+                    nullptr,
+                    (__bridge CFDictionaryRef)dst_attrs,
+                    &cb_rec,
+                    &sess);
+            }
+            if (st != noErr || sess == nullptr) {
                 return nullptr;
             }
             return sess;
