@@ -33,7 +33,13 @@ Zero-dependency Apple Silicon zero-copy video decoding and fused Metal preproces
 
 Requires macOS on Apple Silicon (M1/M2/M3/M4), Xcode Command Line Tools (`clang++`, `xcrun metal`, `xcrun metallib`), CMake >= 3.20, and Python >= 3.10.
 
-Install directly from GitHub:
+Install the prebuilt wheel from PyPI (macOS 14+ on Apple Silicon, Python 3.10–3.13):
+
+```
+pip install metalcv
+```
+
+Or build from GitHub:
 
 ```bash
 pip install git+https://github.com/BUKOWSKIREAL/metalcv.git
