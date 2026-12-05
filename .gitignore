@@ -1,0 +1,36 @@
+# Build artifacts
+build/
+dist/
+*.egg-info/
+_skbuild/
+*.so
+*.dylib
+*.a
+*.o
+*.air
+*.metallib
+
+# Virtual environments
+.venv/
+venv/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Generated test assets
+tests/assets/
+*.mp4
+*.mov
+*.mkv
+*.webm
+
+# macOS / IDEs
+.DS_Store
+.vscode/
+.idea/
+compile_commands.json

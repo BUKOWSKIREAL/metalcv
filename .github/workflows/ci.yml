@@ -1,0 +1,129 @@
+name: CI (Apple Silicon)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-check:
+    name: macOS arm64 / Python ${{ matrix.python-version }}
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure Metal toolchain is active
+        run: |
+          if ! xcrun -sdk macosx --find metal >/dev/null 2>&1; then
+            XCODE_APP=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1)
+            if [ -n "$XCODE_APP" ]; then
+              sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+            fi
+          fi
+          xcrun -sdk macosx --find metal
+          xcrun -sdk macosx --find metallib
+          cmake --version
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Build wheel (PEP 517 isolated)
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --wheel --outdir dist
+
+      - name: Install wheel & verify zero external dynamic dependencies
+        run: |
+          python -m pip install dist/metalcv-*.whl
+          python - <<'PY'
+          import os
+          import subprocess
+          import metalcv
+          from metalcv import decord
+
+          print("metalcv version:", metalcv.__version__)
+          print("decord shim:", decord.VideoReader)
+          print("codecs:", metalcv.probe_codecs())
+
+          so_path = metalcv._metalcv.__file__
+          print("extension binary:", so_path, f"({os.path.getsize(so_path) / 1024:.1f} KiB)")
+          out = subprocess.check_output(["otool", "-L", so_path], text=True)
+          print(out)
+          for line in out.splitlines()[1:]:
+              dep = line.strip().split(" ", 1)[0]
+              if dep.startswith("@"):
+                  continue
+              assert dep.startswith("/System/Library/Frameworks/") or dep.startswith("/usr/lib/"), (
+                  f"Unexpected external dynamic library dependency: {dep}"
+              )
+          print("Zero external runtime dependency check PASSED.")
+          PY
+
+      - name: Compile standalone pure-C++17 consumer (CMake)
+        if: matrix.python-version == '3.13'
+        run: |
+          mkdir -p /tmp/metalcv_cpp_smoke
+          cat <<'EOF' > /tmp/metalcv_cpp_smoke/main.cpp
+          #include <metalcv/metalcv.hpp>
+          #include <iostream>
+          int main() {
+              auto codecs = metalcv::probe_codec_support();
+              metalcv::PreprocessConfig cfg;
+              cfg.width = 224;
+              cfg.height = 224;
+              cfg.dtype = metalcv::DType::FLOAT16;
+              cfg.layout = metalcv::Layout::NCHW;
+              std::cout << "h264=" << codecs.h264 << " hevc=" << codecs.hevc
+                        << " frame_bytes=" << cfg.frame_bytes(1920, 1080) << "\n";
+              return 0;
+          }
+          EOF
+          cat <<'EOF' > /tmp/metalcv_cpp_smoke/CMakeLists.txt
+          cmake_minimum_required(VERSION 3.20)
+          project(metalcv_cpp_smoke LANGUAGES CXX)
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(METALCV_BUILD_PYTHON OFF CACHE BOOL "" FORCE)
+          add_subdirectory("${GITHUB_WORKSPACE}" metalcv_build)
+          add_executable(smoke main.cpp)
+          target_link_libraries(smoke PRIVATE metalcv::metalcv)
+          target_compile_options(smoke PRIVATE -Wall -Wextra -Werror)
+          EOF
+          cmake -S /tmp/metalcv_cpp_smoke -B /tmp/metalcv_cpp_smoke/build -DGITHUB_WORKSPACE="$GITHUB_WORKSPACE"
+          cmake --build /tmp/metalcv_cpp_smoke/build -j
+          /tmp/metalcv_cpp_smoke/build/smoke
+
+      - name: Run full pytest suite if Metal GPU is available
+        if: matrix.python-version == '3.13'
+        run: |
+          HAS_METAL=$(python -c '
+          import ctypes, ctypes.util
+          metal = ctypes.CDLL("/System/Library/Frameworks/Metal.framework/Metal")
+          metal.MTLCreateSystemDefaultDevice.restype = ctypes.c_void_p
+          print("1" if metal.MTLCreateSystemDefaultDevice() else "0")
+          ')
+          if [ "$HAS_METAL" = "1" ]; then
+            brew install ffmpeg
+            python -m pip install pytest numpy opencv-python av
+            pytest -v
+          else
+            echo "No virtualized Metal GPU device on this runner; skipping GPU runtime pytest."
+          fi
+
+      - name: Upload built wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: metalcv-wheel-py${{ matrix.python-version }}
+          path: dist/metalcv-*.whl

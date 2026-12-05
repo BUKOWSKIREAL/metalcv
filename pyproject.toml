@@ -1,0 +1,56 @@
+[build-system]
+requires = ["scikit-build-core>=0.8", "nanobind>=2.0"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "metalcv"
+version = "0.1.0"
+description = "Zero-dependency Apple Silicon zero-copy video decoding and fused Metal preprocessing engine"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [{ name = "Ruijia Zhang", email = "ruijiazhang76@gmail.com" }]
+keywords = ["video", "apple-silicon", "metal", "videotoolbox", "dlpack", "mlx", "pytorch", "mps", "opencv", "decord"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: MacOS X",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS :: MacOS X",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: C++",
+    "Topic :: Multimedia :: Video",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/BUKOWSKIREAL/metalcv"
+Repository = "https://github.com/BUKOWSKIREAL/metalcv"
+Issues = "https://github.com/BUKOWSKIREAL/metalcv/issues"
+
+[project.optional-dependencies]
+numpy = ["numpy>=1.26"]
+mlx = ["mlx>=0.20"]
+torch = ["torch>=2.3"]
+dev = ["pytest>=8.0", "numpy>=1.26", "opencv-python", "av"]
+
+[tool.scikit-build]
+minimum-version = "0.8"
+cmake.version = ">=3.20"
+cmake.build-type = "Release"
+wheel.packages = ["python/metalcv"]
+ninja.make-fallback = true
+build-dir = "build/{wheel_tag}"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"
+markers = [
+    "cpp: standalone pure-C++ CMake consumer and OpenCV adapter tests",
+]
