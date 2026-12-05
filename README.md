@@ -1,11 +1,22 @@
-# metalcv
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/BUKOWSKIREAL/metalcv/main/assets/logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/BUKOWSKIREAL/metalcv/main/assets/logo-light.svg" />
+    <img alt="metalcv" src="https://raw.githubusercontent.com/BUKOWSKIREAL/metalcv/main/assets/logo-light.svg" width="340" />
+  </picture>
+</p>
 
-[![CI](https://github.com/BUKOWSKIREAL/metalcv/actions/workflows/ci.yml/badge.svg)](https://github.com/BUKOWSKIREAL/metalcv/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Platform: Apple Silicon](https://img.shields.io/badge/Platform-Apple%20Silicon%20(macOS)-black.svg)](#installation)
-[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
+<p align="center">
+  <strong>Zero-dependency Apple Silicon zero-copy video decoding and fused Metal preprocessing engine.</strong>
+</p>
 
-Zero-dependency Apple Silicon zero-copy video decoding and fused Metal preprocessing engine.
+<p align="center">
+  <a href="https://pypi.org/project/metalcv/"><img src="https://img.shields.io/pypi/v/metalcv.svg" alt="PyPI" /></a>
+  <a href="https://github.com/BUKOWSKIREAL/metalcv/actions/workflows/ci.yml"><img src="https://github.com/BUKOWSKIREAL/metalcv/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/BUKOWSKIREAL/metalcv/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
+  <a href="#installation"><img src="https://img.shields.io/badge/Platform-Apple%20Silicon%20(macOS)-black.svg" alt="Platform: Apple Silicon" /></a>
+  <a href="https://pypi.org/project/metalcv/"><img src="https://img.shields.io/badge/Python-3.10%2B-3776AB.svg" alt="Python 3.10+" /></a>
+</p>
 
 `metalcv` decodes hardware-accelerated video directly through Apple's native system frameworks (`AVFoundation`, `CoreMedia`, `CoreVideo`, `VideoToolbox`, `Metal`)—with **zero FFmpeg or Homebrew runtime dependencies**—runs fused GPU preprocessing in a single Metal compute pass over unified memory (UMA), and exports true zero-copy tensors via **DLPack v1.0** and the **Python Buffer Protocol** to **NumPy**, **MLX**, **PyTorch MPS**, and **C++ / OpenCV (`cv::Mat`)**.
 
@@ -145,6 +156,14 @@ int main() {
 ```
 
 ## Benchmarks (Apple M4 Pro)
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/BUKOWSKIREAL/metalcv/main/assets/benchmark-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/BUKOWSKIREAL/metalcv/main/assets/benchmark-light.svg" />
+    <img alt="metalcv Apple M4 Pro Benchmarks" src="https://raw.githubusercontent.com/BUKOWSKIREAL/metalcv/main/assets/benchmark-light.svg" width="760" />
+  </picture>
+</p>
 
 - **Hardware**: Apple M4 Pro (12 cores, 24 GB UMA, macOS)
 - **Video**: 4K `3840x2160` 8-bit BT.709 HEVC (`hvc1`, 240 frames / 8s @ 30 fps, **41.8 Mbps**, `GOP=60`, `bframes=3`, high-texture moving scene)
