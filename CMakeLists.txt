@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(metalcv VERSION 0.1.0 LANGUAGES CXX OBJCXX)
+project(metalcv VERSION 0.1.1 LANGUAGES CXX OBJCXX)
 
 if(NOT APPLE)
     message(FATAL_ERROR "metalcv requires macOS on Apple Silicon (Metal + VideoToolbox).")

@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "metalcv"
-version = "0.1.0"
+version = "0.1.1"
 description = "Zero-dependency Apple Silicon zero-copy video decoding and fused Metal preprocessing engine"
 readme = "README.md"
 license = { file = "LICENSE" }

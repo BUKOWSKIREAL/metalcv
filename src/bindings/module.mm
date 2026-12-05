@@ -152,9 +152,12 @@ NB_MODULE(_metalcv, m) {
                Layout layout,
                ColorSpace color_space,
                ResizeMode resize_mode,
-               NormalizeParams normalize) {
+               NormalizeParams normalize,
+               bool auto_rotate,
+               int32_t rotation) {
                 new (self) PreprocessConfig{
-                    width, height, format, dtype, layout, color_space, resize_mode, normalize};
+                    width, height, format, dtype, layout, color_space, resize_mode, normalize,
+                    auto_rotate, rotation};
             },
             nb::arg("width") = 0,
             nb::arg("height") = 0,
@@ -163,7 +166,9 @@ NB_MODULE(_metalcv, m) {
             nb::arg("layout") = Layout::HWC,
             nb::arg("color_space") = ColorSpace::SRGB,
             nb::arg("resize_mode") = ResizeMode::AUTO_ANTIALIAS,
-            nb::arg("normalize") = NormalizeParams{})
+            nb::arg("normalize") = NormalizeParams{},
+            nb::arg("auto_rotate") = true,
+            nb::arg("rotation") = -1)
         .def_rw("width", &PreprocessConfig::width)
         .def_rw("height", &PreprocessConfig::height)
         .def_rw("format", &PreprocessConfig::format)
@@ -172,6 +177,9 @@ NB_MODULE(_metalcv, m) {
         .def_rw("color_space", &PreprocessConfig::color_space)
         .def_rw("resize_mode", &PreprocessConfig::resize_mode)
         .def_rw("normalize", &PreprocessConfig::normalize)
+        .def_rw("auto_rotate", &PreprocessConfig::auto_rotate)
+        .def_rw("rotation", &PreprocessConfig::rotation)
+        .def("effective_rotation", &PreprocessConfig::effective_rotation, nb::arg("track_rotation"))
         .def(
             "resolve_dimensions",
             [](const PreprocessConfig& self, int32_t src_w, int32_t src_h) {
@@ -194,7 +202,9 @@ NB_MODULE(_metalcv, m) {
                 << ", color_space=" << (self.color_space == ColorSpace::SRGB ? "SRGB" : "BT2020_HDR")
                 << ", resize_mode="
                 << (self.resize_mode == ResizeMode::AUTO_ANTIALIAS ? "AUTO_ANTIALIAS" : "BILINEAR")
-                << ", normalize_enabled=" << (self.normalize.enabled ? "True" : "False") << ")";
+                << ", normalize_enabled=" << (self.normalize.enabled ? "True" : "False")
+                << ", auto_rotate=" << (self.auto_rotate ? "True" : "False")
+                << ", rotation=" << self.rotation << ")";
             return oss.str();
         });
 
@@ -208,6 +218,7 @@ NB_MODULE(_metalcv, m) {
         .def_ro("codec", &VideoInfo::codec)
         .def_ro("is_hdr_10bit", &VideoInfo::is_hdr_10bit)
         .def_ro("has_hardware_decode", &VideoInfo::has_hardware_decode)
+        .def_ro("rotation", &VideoInfo::rotation)
         .def("__repr__", [](const VideoInfo& self) {
             std::ostringstream oss;
             oss << "VideoInfo(width=" << self.width
@@ -217,7 +228,8 @@ NB_MODULE(_metalcv, m) {
                 << ", duration_sec=" << self.duration_sec
                 << ", codec='" << self.codec
                 << "', is_hdr_10bit=" << (self.is_hdr_10bit ? "True" : "False")
-                << ", has_hardware_decode=" << (self.has_hardware_decode ? "True" : "False") << ")";
+                << ", has_hardware_decode=" << (self.has_hardware_decode ? "True" : "False")
+                << ", rotation=" << self.rotation << ")";
             return oss.str();
         });
 

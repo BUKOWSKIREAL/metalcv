@@ -26,7 +26,7 @@
 - **Native Hardware Codecs**: H.264, HEVC (8-bit SDR & 10-bit HDR P010), AV1 (M3/M4+ hardware, graceful software fallback on M1/M2), and VP9 (unlocked via `VTRegisterSupplementalVideoDecoderIfAvailable`).
 - **Fused Single-Pass Metal Compute Preprocessing**:
   - Compile-time **Metal Function Constants** specialization (zero runtime branches for SDR/HDR/layout/format/AA) + lock-free 512-slot completion ticket ring.
-  - `CVImageBufferGetCleanRect` clean-aperture sampling for odd/cropped resolutions.
+  - `CVImageBufferGetCleanRect` clean-aperture sampling and zero-copy `preferredTransform` auto-rotation (0° / 90° / 180° / 270°, matching OpenCV / iPhone portrait orientation via compile-time Metal Function Constant).
   - Adaptive **4×4 hardware-bilinear antialiasing** (64-texel area filter) when downscaling by `> 2×` (`AUTO_ANTIALIAS`), matching `cv2.INTER_AREA` / `torchvision(..., antialias=True)`.
   - Full 8-bit SDR & 10-bit HDR P010 (`x420`) pipeline with BT.601 / BT.709 / BT.2020 matrices and fused **HLG / PQ HDR → linear → tone mapping → BT.2020→BT.709 gamut mapping → sRGB OETF** (plus `BT2020_HDR` passthrough).
   - Format (`RGB`, `BGR`, `RGBA`), dtype (`uint8`, `float16`, `float32`), layout (`HWC`, `NCHW`), and channel normalization `(x - mean) / std` fused in registers.

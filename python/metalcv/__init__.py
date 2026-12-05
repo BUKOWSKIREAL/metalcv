@@ -28,7 +28,7 @@ from ._metalcv import (
     probe_codecs as _probe_codecs_raw,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 trim_pool = pool_trim
 
@@ -62,6 +62,8 @@ CAP_PROP_FRAME_WIDTH = 3
 CAP_PROP_FRAME_HEIGHT = 4
 CAP_PROP_FPS = 5
 CAP_PROP_FRAME_COUNT = 7
+CAP_PROP_ORIENTATION_META = 48
+CAP_PROP_ORIENTATION_AUTO = 49
 
 _IMAGENET_MEAN = (0.485, 0.456, 0.406)
 _IMAGENET_STD = (0.229, 0.224, 0.225)
@@ -220,6 +222,8 @@ def _copy_config(src: PreprocessConfig) -> PreprocessConfig:
     dst.layout = src.layout
     dst.color_space = src.color_space
     dst.resize_mode = src.resize_mode
+    dst.auto_rotate = bool(src.auto_rotate)
+    dst.rotation = int(src.rotation)
     norm = NormalizeParams()
     norm.mean = list(src.normalize.mean)
     norm.std = list(src.normalize.std)
@@ -242,6 +246,8 @@ def build_config(
     normalize: Any = None,
     mean: Sequence[float] | None = None,
     std: Sequence[float] | None = None,
+    auto_rotate: bool | None = None,
+    rotation: int | None = None,
 ) -> PreprocessConfig:
     """Construct a PreprocessConfig from ergonomic Python arguments."""
     cfg = _copy_config(base) if base is not None else PreprocessConfig()
@@ -266,6 +272,13 @@ def build_config(
         cfg.resize_mode = _coerce_resize_mode(resize_mode)
     if normalize is not None or mean is not None or std is not None:
         cfg.normalize = _coerce_normalize(normalize, mean=mean, std=std)
+    if auto_rotate is not None:
+        cfg.auto_rotate = bool(auto_rotate)
+    if rotation is not None:
+        rot = int(rotation)
+        if rot not in (-1, 0, 90, 180, 270, -90, -180, -270):
+            raise ValueError(f"rotation must be a multiple of 90 (or -1 for auto), got {rotation!r}")
+        cfg.rotation = rot if rot == -1 else (rot % 360)
     return cfg
 
 
@@ -577,6 +590,8 @@ class VideoCapture:
         normalize: Any = None,
         mean: Sequence[float] | None = None,
         std: Sequence[float] | None = None,
+        auto_rotate: bool | None = None,
+        rotation: int | None = None,
         device: str | Device = "auto",
         prefetch_depth: int = 4,
         prefetch: int | None = None,
@@ -599,6 +614,8 @@ class VideoCapture:
             normalize=normalize,
             mean=mean,
             std=std,
+            auto_rotate=auto_rotate,
+            rotation=rotation,
         )
         self._path = os.fspath(path)
         effective_prefetch = int(prefetch if prefetch is not None else prefetch_depth)
@@ -624,6 +641,10 @@ class VideoCapture:
     @property
     def height(self) -> int:
         return int(self.info.height)
+
+    @property
+    def rotation(self) -> int:
+        return int(self.info.rotation)
 
     @property
     def fps(self) -> float:
@@ -674,6 +695,10 @@ class VideoCapture:
             return float(self.fps)
         if prop_id == CAP_PROP_FRAME_COUNT:
             return float(self.frame_count)
+        if prop_id == CAP_PROP_ORIENTATION_META:
+            return float(self.rotation)
+        if prop_id == CAP_PROP_ORIENTATION_AUTO:
+            return 1.0 if bool(self._config.auto_rotate) else 0.0
         return 0.0
 
     def set(self, prop_id: int, value: float) -> bool:
@@ -730,6 +755,8 @@ class VideoReader:
         normalize: Any = None,
         mean: Sequence[float] | None = None,
         std: Sequence[float] | None = None,
+        auto_rotate: bool | None = None,
+        rotation: int | None = None,
         device: str | Device = "auto",
         config: PreprocessConfig | None = None,
     ) -> None:
@@ -758,6 +785,8 @@ class VideoReader:
             normalize=normalize,
             mean=mean,
             std=std,
+            auto_rotate=auto_rotate,
+            rotation=rotation,
         )
         self._cursor = 0
 
@@ -770,11 +799,23 @@ class VideoReader:
 
     @property
     def width(self) -> int:
-        return int(self.info.width)
+        info = self.info
+        track_swap = info.rotation in (90, 270)
+        eff_rot = self._default_config.effective_rotation(info.rotation)
+        eff_swap = eff_rot in (90, 270)
+        return int(info.height if track_swap != eff_swap else info.width)
 
     @property
     def height(self) -> int:
-        return int(self.info.height)
+        info = self.info
+        track_swap = info.rotation in (90, 270)
+        eff_rot = self._default_config.effective_rotation(info.rotation)
+        eff_swap = eff_rot in (90, 270)
+        return int(info.width if track_swap != eff_swap else info.height)
+
+    @property
+    def rotation(self) -> int:
+        return int(self.info.rotation)
 
     @property
     def fps(self) -> float:
@@ -818,6 +859,8 @@ class VideoReader:
         normalize: Any = None,
         mean: Sequence[float] | None = None,
         std: Sequence[float] | None = None,
+        auto_rotate: bool | None = None,
+        rotation: int | None = None,
         device: str | Device | None = None,
         config: PreprocessConfig | None = None,
     ) -> Any:
@@ -834,6 +877,8 @@ class VideoReader:
             and normalize is None
             and mean is None
             and std is None
+            and auto_rotate is None
+            and rotation is None
         ):
             cfg = config if config is not None else self._default_config
         else:
@@ -850,6 +895,8 @@ class VideoReader:
                 normalize=normalize,
                 mean=mean,
                 std=std,
+                auto_rotate=auto_rotate,
+                rotation=rotation,
             )
         if device is None:
             tensor = self._decoder.get_batch(idx_list, cfg, self._dlpack_device)
@@ -935,6 +982,8 @@ __all__ = [
     "CAP_PROP_FRAME_COUNT",
     "CAP_PROP_FRAME_HEIGHT",
     "CAP_PROP_FRAME_WIDTH",
+    "CAP_PROP_ORIENTATION_AUTO",
+    "CAP_PROP_ORIENTATION_META",
     "CAP_PROP_POS_FRAMES",
     "CAP_PROP_POS_MSEC",
     "CodecSupport",

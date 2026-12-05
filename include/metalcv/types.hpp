@@ -101,6 +101,12 @@ struct NormalizeParams {
     bool enabled = false;
 };
 
+constexpr int32_t normalize_rotation_deg(int32_t deg) noexcept {
+    int32_t m = ((deg % 360) + 360) % 360;
+    int32_t q = ((m + 45) / 90) % 4;
+    return q * 90;
+}
+
 struct PreprocessConfig {
     // 0 means native dimension (if only one of width/height is > 0, the other preserves aspect ratio).
     int32_t width = 0;
@@ -111,6 +117,18 @@ struct PreprocessConfig {
     ColorSpace color_space = ColorSpace::SRGB;
     ResizeMode resize_mode = ResizeMode::AUTO_ANTIALIAS;
     NormalizeParams normalize{};
+    // Automatically apply track preferredTransform rotation (default: true, matches cv2.VideoCapture).
+    bool auto_rotate = true;
+    // Effective clockwise rotation in degrees: -1 = auto from track when auto_rotate is true,
+    // or explicit override in {0, 90, 180, 270}.
+    int32_t rotation = -1;
+
+    constexpr int32_t effective_rotation(int32_t track_rotation) const noexcept {
+        if (rotation >= 0) {
+            return normalize_rotation_deg(rotation);
+        }
+        return auto_rotate ? normalize_rotation_deg(track_rotation) : 0;
+    }
 
     void resolve_dimensions(int32_t src_w, int32_t src_h, int32_t& out_w, int32_t& out_h) const noexcept {
         if (src_w <= 0) src_w = 1;
@@ -152,6 +170,8 @@ struct VideoInfo {
     std::string codec;
     bool is_hdr_10bit = false;
     bool has_hardware_decode = false;
+    // Clockwise display rotation in degrees from AVAssetTrack.preferredTransform (0, 90, 180, 270).
+    int32_t rotation = 0;
 };
 
 struct CodecSupport {

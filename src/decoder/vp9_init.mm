@@ -477,6 +477,23 @@ TrackFormatAnalysis analyze_video_track(AVAsset* asset,
         out.info.height = static_cast<int32_t>(std::lround(std::fabs(nat.height)));
     }
 
+    // Extract clockwise display rotation (0, 90, 180, 270) from track preferredTransform (tkhd matrix).
+    {
+        CGAffineTransform t = track.preferredTransform;
+        int32_t rot_deg = 0;
+        const double scale_a = std::hypot(static_cast<double>(t.a), static_cast<double>(t.b));
+        if (scale_a > 1e-6) {
+            const double angle =
+                std::atan2(static_cast<double>(t.b), static_cast<double>(t.a)) * (180.0 / M_PI);
+            const int32_t snapped = static_cast<int32_t>(std::llround(angle / 90.0)) * 90;
+            rot_deg = ((snapped % 360) + 360) % 360;
+        }
+        out.info.rotation = rot_deg;
+        if (rot_deg == 90 || rot_deg == 270) {
+            std::swap(out.info.width, out.info.height);
+        }
+    }
+
     out.info.is_hdr_10bit = is_10bit || is_hdr_transfer;
 
     // Pixel format policy:

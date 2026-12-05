@@ -174,7 +174,8 @@ inline uint32_t make_pso_key(bool is_bgra,
                              uint32_t aa_x,
                              uint32_t aa_y,
                              uint32_t c_aa_x,
-                             uint32_t c_aa_y) noexcept {
+                             uint32_t c_aa_y,
+                             uint32_t rot_code) noexcept {
     return (is_bgra ? 1u : 0u) |
            ((is_vec4 ? 1u : 0u) << 1) |
            ((dt_idx & 3u) << 2) |
@@ -185,7 +186,8 @@ inline uint32_t make_pso_key(bool is_bgra,
            ((aa_x & 15u) << 9) |
            ((aa_y & 15u) << 13) |
            ((c_aa_x & 7u) << 17) |
-           ((c_aa_y & 7u) << 20);
+           ((c_aa_y & 7u) << 20) |
+           ((rot_code & 3u) << 23);
 }
 
 inline NSString* kernel_name_for(bool is_bgra, bool is_vec4, uint32_t dt_idx) noexcept {
@@ -222,7 +224,8 @@ inline id<MTLComputePipelineState> compile_specialized_pso(id<MTLDevice> device,
                                                            uint32_t aa_x,
                                                            uint32_t aa_y,
                                                            uint32_t c_aa_x,
-                                                           uint32_t c_aa_y) {
+                                                           uint32_t c_aa_y,
+                                                           uint32_t rot_code) {
     @autoreleasepool {
         MTLFunctionConstantValues* constants = [[MTLFunctionConstantValues alloc] init];
         bool b_transfer = has_transfer;
@@ -233,6 +236,7 @@ inline id<MTLComputePipelineState> compile_specialized_pso(id<MTLDevice> device,
         uint32_t u_aay = aa_y;
         uint32_t u_caax = c_aa_x;
         uint32_t u_caay = c_aa_y;
+        uint32_t u_rot = rot_code & 3u;
 
         [constants setConstantValue:&b_transfer type:MTLDataTypeBool atIndex:0];
         [constants setConstantValue:&b_nchw type:MTLDataTypeBool atIndex:1];
@@ -245,6 +249,7 @@ inline id<MTLComputePipelineState> compile_specialized_pso(id<MTLDevice> device,
                 [constants setConstantValue:&u_caax type:MTLDataTypeUInt atIndex:6];
                 [constants setConstantValue:&u_caay type:MTLDataTypeUInt atIndex:7];
             }
+            [constants setConstantValue:&u_rot type:MTLDataTypeUInt atIndex:8];
         }
 
         NSString* fnName = kernel_name_for(is_bgra, is_vec4, dt_idx);
@@ -312,12 +317,14 @@ struct MetalProcessor::Impl {
                                                    uint32_t aa_y,
                                                    uint32_t c_aa_x,
                                                    uint32_t c_aa_y,
+                                                   uint32_t rot_code,
                                                    bool& out_cached) {
         out_cached = true;
         const uint32_t key = make_pso_key(
             is_bgra, is_vec4, dt_idx, has_transfer, layout_nchw, pixel_format, normalize,
             is_vec4 ? 1u : aa_x, is_vec4 ? 1u : aa_y,
-            (is_vec4 || is_bgra) ? 1u : c_aa_x, (is_vec4 || is_bgra) ? 1u : c_aa_y);
+            (is_vec4 || is_bgra) ? 1u : c_aa_x, (is_vec4 || is_bgra) ? 1u : c_aa_y,
+            is_vec4 ? 0u : rot_code);
         {
             std::lock_guard<std::mutex> lk(pso_mutex);
             auto it = pso_cache.find(key);
@@ -327,7 +334,7 @@ struct MetalProcessor::Impl {
         }
         id<MTLComputePipelineState> compiled = compile_specialized_pso(
             device, library, is_bgra, is_vec4, dt_idx, has_transfer, layout_nchw, pixel_format,
-            normalize, aa_x, aa_y, c_aa_x, c_aa_y);
+            normalize, aa_x, aa_y, c_aa_x, c_aa_y, rot_code);
         if (compiled == nil) {
             out_cached = false;
             return nil;
@@ -458,7 +465,8 @@ bool MetalProcessor::init() {
         id<MTLComputePipelineState> sanity = compile_specialized_pso(
             dev, lib, /*is_bgra=*/false, /*is_vec4=*/false, /*dt_idx=*/0u,
             /*has_transfer=*/false, /*layout_nchw=*/false, /*pixel_format=*/0u,
-            /*normalize=*/false, /*aa_x=*/1u, /*aa_y=*/1u, /*c_aa_x=*/1u, /*c_aa_y=*/1u);
+            /*normalize=*/false, /*aa_x=*/1u, /*aa_y=*/1u, /*c_aa_x=*/1u, /*c_aa_y=*/1u,
+            /*rot_code=*/0u);
         if (sanity == nil) {
             CFRelease(cache);
             return false;
@@ -470,7 +478,8 @@ bool MetalProcessor::init() {
         {
             std::lock_guard<std::mutex> plk(impl_->pso_mutex);
             impl_->pso_cache.emplace(
-                make_pso_key(false, false, 0u, false, false, 0u, false, 1u, 1u, 1u, 1u), sanity);
+                make_pso_key(false, false, 0u, false, false, 0u, false, 1u, 1u, 1u, 1u, 0u),
+                sanity);
         }
         {
             std::lock_guard<std::mutex> clk(impl_->cache_mutex);
@@ -623,9 +632,15 @@ uint64_t MetalProcessor::enqueue_frame(void* cv_pixel_buffer,
     const int32_t src_w = std::max<int32_t>(1, static_cast<int32_t>(std::lround(cw)));
     const int32_t src_h = std::max<int32_t>(1, static_cast<int32_t>(std::lround(ch)));
 
+    const int32_t rot_deg = (cfg.rotation >= 0) ? normalize_rotation_deg(cfg.rotation) : 0;
+    const uint32_t rot_code = static_cast<uint32_t>(rot_deg / 90);
+    const bool swap_wh = (rot_code == 1u || rot_code == 3u);
+    const int32_t oriented_w = swap_wh ? src_h : src_w;
+    const int32_t oriented_h = swap_wh ? src_w : src_h;
+
     int32_t dst_w = 0;
     int32_t dst_h = 0;
-    cfg.resolve_dimensions(src_w, src_h, dst_w, dst_h);
+    cfg.resolve_dimensions(oriented_w, oriented_h, dst_w, dst_h);
     if (dst_w <= 0 || dst_h <= 0) {
         return 0;
     }
@@ -701,8 +716,9 @@ uint64_t MetalProcessor::enqueue_frame(void* cv_pixel_buffer,
     }
 
     // Adaptive hardware bilinear antialiasing (luma + half-resolution-aware chroma):
-    const float scale_x = fcw / static_cast<float>(dst_w);
-    const float scale_y = fch / static_cast<float>(dst_h);
+    // For 90°/270° rotation, source X maps to output Y (dst_h) and source Y maps to output X (dst_w).
+    const float scale_x = fcw / static_cast<float>(swap_wh ? dst_h : dst_w);
+    const float scale_y = fch / static_cast<float>(swap_wh ? dst_w : dst_h);
     u.aa_taps_x = 1u;
     u.aa_taps_y = 1u;
     u.c_aa_taps_x = 1u;
@@ -824,10 +840,10 @@ uint64_t MetalProcessor::enqueue_frame(void* cv_pixel_buffer,
         u.norm_inv_std[0] = u.norm_inv_std[1] = u.norm_inv_std[2] = u.norm_inv_std[3] = 1.0f;
     }
 
-    // Choose specialized pipeline key (compile-time unrolled AA taps & vec4 eligibility).
+    // Choose specialized pipeline key (compile-time unrolled AA taps, rotation & vec4 eligibility).
     const bool is_1x1 = (u.aa_taps_x <= 1u && u.aa_taps_y <= 1u);
     const bool use_vec4 =
-        (!is_bgra && is_1x1 && dst_w >= 4 && ((dst_w & 3) == 0) &&
+        (!is_bgra && is_1x1 && rot_code == 0u && dst_w >= 4 && ((dst_w & 3) == 0) &&
          ((dst_elem_offset & 3u) == 0u));
 
     const uint32_t dt_idx = dtype_index(cfg.dtype);
@@ -835,7 +851,7 @@ uint64_t MetalProcessor::enqueue_frame(void* cv_pixel_buffer,
     id<MTLComputePipelineState> pso = impl_->get_or_compile_pso(
         is_bgra, use_vec4, dt_idx, u.transfer_mode != kTransferNone,
         cfg.layout == Layout::NCHW, u.pixel_format, cfg.normalize.enabled,
-        u.aa_taps_x, u.aa_taps_y, u.c_aa_taps_x, u.c_aa_taps_y, pso_cached);
+        u.aa_taps_x, u.aa_taps_y, u.c_aa_taps_x, u.c_aa_taps_y, rot_code, pso_cached);
     if (pso == nil) {
         return 0;
     }

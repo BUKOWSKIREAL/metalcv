@@ -13,6 +13,7 @@ constant uint kAATapsX       [[function_constant(4)]];  // 1..8 (compile-time un
 constant uint kAATapsY       [[function_constant(5)]];  // 1..8
 constant uint kCAATapsX      [[function_constant(6)]];  // 1..5
 constant uint kCAATapsY      [[function_constant(7)]];  // 1..5
+constant uint kRotation      [[function_constant(8)]];  // 0 = 0°, 1 = 90° CW, 2 = 180°, 3 = 270° CW
 
 // -----------------------------------------------------------------------------
 // Uniforms shared between Objective-C++ (metal_processor.mm) and MSL.
@@ -183,6 +184,33 @@ inline float3 yuv_to_rgb(float y_raw, float2 uv_raw, constant PreprocessUniforms
     return process_color_space(rgb_prime, u);
 }
 
+inline void rotated_src_cell(
+    uint2 gid,
+    float2 inv_dst,
+    thread float2& cell_origin,
+    thread float2& cell_size
+) {
+    if (kRotation == 0u) {
+        cell_origin = float2(gid) * inv_dst;
+        cell_size = inv_dst;
+    } else if (kRotation == 1u) {
+        // 90 deg CW: source (sx, sy) = (ty, 1 - tx)
+        cell_origin = float2(float(gid.y) * inv_dst.y, 1.0f - float(gid.x + 1u) * inv_dst.x);
+        cell_size = float2(inv_dst.y, inv_dst.x);
+    } else if (kRotation == 2u) {
+        // 180 deg: source (sx, sy) = (1 - tx, 1 - ty)
+        cell_origin = float2(
+            1.0f - float(gid.x + 1u) * inv_dst.x,
+            1.0f - float(gid.y + 1u) * inv_dst.y
+        );
+        cell_size = inv_dst;
+    } else {
+        // 270 deg CW (90 deg CCW): source (sx, sy) = (1 - ty, tx)
+        cell_origin = float2(1.0f - float(gid.y + 1u) * inv_dst.y, float(gid.x) * inv_dst.x);
+        cell_size = float2(inv_dst.y, inv_dst.x);
+    }
+}
+
 inline float3 sample_yuv_pixel(
     texture2d<float, access::sample> y_tex,
     texture2d<float, access::sample> uv_tex,
@@ -190,12 +218,14 @@ inline float3 sample_yuv_pixel(
     constant PreprocessUniforms& u
 ) {
     float2 inv_dst = u.inv_params.xy;
+    float2 cell_origin, cell_size;
+    rotated_src_cell(gid, inv_dst, cell_origin, cell_size);
     float y_raw = 0.0f;
     float2 uv_raw = float2(0.0f);
 
     if (kAATapsX <= 1u && kAATapsY <= 1u) {
         // Fast 1x1 bilinear
-        float2 t = (float2(gid) + 0.5f) * inv_dst;
+        float2 t = fma(0.5f, cell_size, cell_origin);
         float2 uv_y = clamp(fma(t, u.y_uv_rect.zw, u.y_uv_rect.xy), u.y_uv_clamp.xy, u.y_uv_clamp.zw);
         float2 uv_c = clamp(fma(t, u.c_uv_rect.zw, u.c_uv_rect.xy), u.c_uv_clamp.xy, u.c_uv_clamp.zw);
         y_raw = y_tex.sample(kLinearSampler, uv_y).r;
@@ -203,9 +233,9 @@ inline float3 sample_yuv_pixel(
     } else {
         // Compile-time unrolled N x M luma grid + half-res-aware chroma grid.
         // Precomputing vx[] / cx[] once in registers avoids redundant FMA+clamp inside iy loop.
-        float2 y_pix_step = u.y_uv_rect.zw * inv_dst;
+        float2 y_pix_step = u.y_uv_rect.zw * cell_size;
         float2 y_tap_step = y_pix_step / float2(float(kAATapsX), float(kAATapsY));
-        float2 y_base = fma(float2(gid), y_pix_step, u.y_uv_rect.xy) + 0.5f * y_tap_step;
+        float2 y_base = fma(cell_origin, u.y_uv_rect.zw, u.y_uv_rect.xy) + 0.5f * y_tap_step;
 
         float vx[8];
         #pragma unroll
@@ -223,13 +253,13 @@ inline float3 sample_yuv_pixel(
         y_raw *= (1.0f / float(kAATapsX * kAATapsY));
 
         if (kCAATapsX <= 1u && kCAATapsY <= 1u) {
-            float2 t = (float2(gid) + 0.5f) * inv_dst;
+            float2 t = fma(0.5f, cell_size, cell_origin);
             float2 uv_c = clamp(fma(t, u.c_uv_rect.zw, u.c_uv_rect.xy), u.c_uv_clamp.xy, u.c_uv_clamp.zw);
             uv_raw = uv_tex.sample(kLinearSampler, uv_c).rg;
         } else {
-            float2 c_pix_step = u.c_uv_rect.zw * inv_dst;
+            float2 c_pix_step = u.c_uv_rect.zw * cell_size;
             float2 c_tap_step = c_pix_step / float2(float(kCAATapsX), float(kCAATapsY));
-            float2 c_base = fma(float2(gid), c_pix_step, u.c_uv_rect.xy) + 0.5f * c_tap_step;
+            float2 c_base = fma(cell_origin, u.c_uv_rect.zw, u.c_uv_rect.xy) + 0.5f * c_tap_step;
 
             float cx[5];
             #pragma unroll
@@ -257,16 +287,18 @@ inline float4 sample_bgra_pixel(
     constant PreprocessUniforms& u
 ) {
     float2 inv_dst = u.inv_params.xy;
+    float2 cell_origin, cell_size;
+    rotated_src_cell(gid, inv_dst, cell_origin, cell_size);
     float4 rgba = float4(0.0f);
 
     if (kAATapsX <= 1u && kAATapsY <= 1u) {
-        float2 t = (float2(gid) + 0.5f) * inv_dst;
+        float2 t = fma(0.5f, cell_size, cell_origin);
         float2 uv = clamp(fma(t, u.y_uv_rect.zw, u.y_uv_rect.xy), u.y_uv_clamp.xy, u.y_uv_clamp.zw);
         rgba = bgra_tex.sample(kLinearSampler, uv);
     } else {
-        float2 pix_step = u.y_uv_rect.zw * inv_dst;
+        float2 pix_step = u.y_uv_rect.zw * cell_size;
         float2 tap_step = pix_step / float2(float(kAATapsX), float(kAATapsY));
-        float2 base = fma(float2(gid), pix_step, u.y_uv_rect.xy) + 0.5f * tap_step;
+        float2 base = fma(cell_origin, u.y_uv_rect.zw, u.y_uv_rect.xy) + 0.5f * tap_step;
 
         float vx[8];
         #pragma unroll

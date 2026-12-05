@@ -560,9 +560,13 @@ struct StreamDecoder::Impl {
                 ? static_cast<int32_t>(std::lround(clean_rect.size.height))
                 : static_cast<int32_t>(CVPixelBufferGetHeight(pb));
 
+        const bool swap_wh = (cfg.rotation == 90 || cfg.rotation == 270);
+        const int32_t oriented_w = swap_wh ? src_h : src_w;
+        const int32_t oriented_h = swap_wh ? src_w : src_h;
+
         int32_t out_w = 0;
         int32_t out_h = 0;
-        cfg.resolve_dimensions(src_w, src_h, out_w, out_h);
+        cfg.resolve_dimensions(oriented_w, oriented_h, out_w, out_h);
 
         PreprocessConfig frame_cfg = cfg;
         frame_cfg.width = out_w;
@@ -1748,7 +1752,7 @@ struct StreamDecoder::Impl {
 
         int32_t est_out_w = 0;
         int32_t est_out_h = 0;
-        cfg.resolve_dimensions(analysis.info.width, analysis.info.height, est_out_w, est_out_h);
+        cfg.resolve_dimensions(info.width, info.height, est_out_w, est_out_h);
         const size_t est_frame_bytes = cfg.frame_bytes(est_out_w, est_out_h);
 
         if (new_gops.size() >= 2u) {
@@ -1983,9 +1987,13 @@ struct StreamDecoder::Impl {
                         ? static_cast<int32_t>(std::lround(clean_rect.size.height))
                         : static_cast<int32_t>(CVPixelBufferGetHeight(pb));
 
+                const bool swap_wh = (cfg.rotation == 90 || cfg.rotation == 270);
+                const int32_t oriented_w = swap_wh ? src_h : src_w;
+                const int32_t oriented_h = swap_wh ? src_w : src_h;
+
                 int32_t out_w = 0;
                 int32_t out_h = 0;
-                cfg.resolve_dimensions(src_w, src_h, out_w, out_h);
+                cfg.resolve_dimensions(oriented_w, oriented_h, out_w, out_h);
 
                 PreprocessConfig frame_cfg = cfg;
                 frame_cfg.width = out_w;
@@ -2079,11 +2087,19 @@ struct StreamDecoder::Impl {
             asset = new_asset;
             track = new_track;
             info = analysis.info;
+            const bool track_swapped = (analysis.info.rotation == 90 || analysis.info.rotation == 270);
+            const int32_t raw_w = track_swapped ? analysis.info.height : analysis.info.width;
+            const int32_t raw_h = track_swapped ? analysis.info.width : analysis.info.height;
+            const int32_t eff_rot = in_cfg.effective_rotation(analysis.info.rotation);
+            const bool eff_swapped = (eff_rot == 90 || eff_rot == 270);
+            info.width = eff_swapped ? raw_h : raw_w;
+            info.height = eff_swapped ? raw_w : raw_h;
             preferred_pixel_format = analysis.preferred_pixel_format;
             explicit_ycbcr_matrix = analysis.explicit_ycbcr_matrix;
             explicit_color_primaries = analysis.explicit_color_primaries;
             explicit_transfer_function = analysis.explicit_transfer_function;
             cfg = in_cfg;
+            cfg.rotation = eff_rot;
             prefetch_depth = std::max<int32_t>(1, in_prefetch_depth);
             current_frame_idx.store(0, std::memory_order_release);
 

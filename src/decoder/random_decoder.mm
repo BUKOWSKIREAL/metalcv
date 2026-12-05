@@ -1270,13 +1270,22 @@ struct RandomAccessDecoder::Impl {
         const int64_t total_frames = static_cast<int64_t>(pts_to_decode.size());
         const size_t batch_size = raw_indices.size();
 
+        const bool track_swapped = (info.rotation == 90 || info.rotation == 270);
+        const int32_t raw_w = track_swapped ? info.height : info.width;
+        const int32_t raw_h = track_swapped ? info.width : info.height;
+        const int32_t eff_rot = cfg.effective_rotation(info.rotation);
+        const bool eff_swapped = (eff_rot == 90 || eff_rot == 270);
+        const int32_t oriented_w = eff_swapped ? raw_h : raw_w;
+        const int32_t oriented_h = eff_swapped ? raw_w : raw_h;
+
         int32_t out_w = 0;
         int32_t out_h = 0;
-        cfg.resolve_dimensions(info.width, info.height, out_w, out_h);
+        cfg.resolve_dimensions(oriented_w, oriented_h, out_w, out_h);
 
         PreprocessConfig resolved_cfg = cfg;
         resolved_cfg.width = out_w;
         resolved_cfg.height = out_h;
+        resolved_cfg.rotation = eff_rot;
 
         if (batch_size == 0) {
             BatchResult empty_res;
