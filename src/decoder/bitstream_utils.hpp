@@ -13,12 +13,14 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <numeric>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "metalcv/types.hpp"
@@ -73,6 +75,199 @@ CMTime map_sample_pts_to_track_time(AVAssetTrack* track, CMTime sample_pts);
 TrackFormatAnalysis analyze_video_track(AVAsset* asset,
                                         AVAssetTrack* track,
                                         int64_t exact_frame_count_override);
+
+// -----------------------------------------------------------------------------
+// Shared Edit-List (elst / AVAssetTrack.segments) Visible Timeline Helpers
+// -----------------------------------------------------------------------------
+struct VisibleFrameEntry {
+    int64_t decode_idx = 0;  // index into raw decode-order sample table
+    double pts_sec = 0.0;    // edited track presentation start time in seconds
+    double end_sec = 0.0;    // edited track presentation end time in seconds (>= pts_sec)
+};
+
+inline bool sample_overlaps_edit_source(CMTime pts,
+                                        CMTime dur,
+                                        CMTime src_start,
+                                        CMTime src_end) noexcept {
+    if (!CMTIME_IS_NUMERIC(pts) || !CMTIME_IS_NUMERIC(src_start) || !CMTIME_IS_NUMERIC(src_end)) {
+        return true;
+    }
+    const double p = CMTimeGetSeconds(pts);
+    const double d = (CMTIME_IS_NUMERIC(dur) && CMTimeGetSeconds(dur) > 0.0)
+                         ? CMTimeGetSeconds(dur)
+                         : 0.0;
+    const double s0 = CMTimeGetSeconds(src_start);
+    const double s1 = CMTimeGetSeconds(src_end);
+    constexpr double kEps = 1e-4;
+    if (p >= s1 - kEps) {
+        return false;
+    }
+    if (d > 0.0) {
+        return (p + d) > (s0 + kEps);
+    }
+    return p >= (s0 - kEps);
+}
+
+// Build the visible frame sequence (mapping user frame index -> raw decode_idx + exact
+// presentation [pts_sec, end_sec] on the edited track timeline) from raw presentation-sorted
+// sample indices and AVAssetTrack.segments.
+//
+// Preserves full raw decode tables in the caller so frames before an edit's src.start remain
+// available as keyframe/GOP/RPS references while being hidden from user-facing indices.
+template <typename GetTimingFn>
+inline std::vector<VisibleFrameEntry> build_visible_frames(
+    AVAssetTrack* track,
+    const std::vector<int64_t>& raw_pts_order,
+    GetTimingFn&& get_timing,
+    double fallback_fps = 0.0) {
+    std::vector<VisibleFrameEntry> out;
+    if (raw_pts_order.empty()) {
+        return out;
+    }
+
+    auto emit_all_unmapped = [&]() {
+        out.reserve(out.size() + raw_pts_order.size());
+        for (int64_t d : raw_pts_order) {
+            auto [p, dur] = get_timing(d);
+            const double start_sec = CMTIME_IS_NUMERIC(p) ? CMTimeGetSeconds(p) : 0.0;
+            const double dur_sec =
+                (CMTIME_IS_NUMERIC(dur) && CMTimeGetSeconds(dur) > 0.0) ? CMTimeGetSeconds(dur) : 0.0;
+            out.push_back(VisibleFrameEntry{d, start_sec, start_sec + dur_sec});
+        }
+    };
+
+    NSArray<AVAssetTrackSegment*>* segs = track ? track.segments : nil;
+    if (!segs || segs.count == 0) {
+        emit_all_unmapped();
+    } else {
+        out.reserve(raw_pts_order.size());
+        for (AVAssetTrackSegment* seg in segs) {
+            if (seg.empty) {
+                continue;
+            }
+            CMTimeRange src = seg.timeMapping.source;
+            CMTimeRange dst = seg.timeMapping.target;
+            if (CMTIMERANGE_IS_INVALID(src) || !CMTIME_IS_NUMERIC(src.start) ||
+                !CMTIME_IS_NUMERIC(src.duration)) {
+                emit_all_unmapped();
+                continue;
+            }
+            const CMTime src_end = CMTimeAdd(src.start, src.duration);
+            const double src_end_sec = CMTimeGetSeconds(src_end);
+            const bool has_dst = !CMTIMERANGE_IS_INVALID(dst) && CMTIME_IS_NUMERIC(dst.start) &&
+                                 CMTIME_IS_NUMERIC(dst.duration) &&
+                                 CMTimeCompare(src.duration, kCMTimeZero) > 0;
+
+            auto it = std::lower_bound(
+                raw_pts_order.begin(),
+                raw_pts_order.end(),
+                src.start,
+                [&](int64_t d, CMTime target) {
+                    auto [p, dur] = get_timing(d);
+                    (void)dur;
+                    return CMTIME_IS_NUMERIC(p) && CMTimeCompare(p, target) < 0;
+                });
+
+            // Step back if immediately preceding sample's duration overlaps src.start.
+            while (it != raw_pts_order.begin()) {
+                auto prev = std::prev(it);
+                auto [p, dur] = get_timing(*prev);
+                if (sample_overlaps_edit_source(p, dur, src.start, src_end)) {
+                    it = prev;
+                } else {
+                    break;
+                }
+            }
+
+            for (; it != raw_pts_order.end(); ++it) {
+                const int64_t d = *it;
+                auto [p, dur] = get_timing(d);
+                if (CMTIME_IS_NUMERIC(p) && CMTimeGetSeconds(p) >= src_end_sec - 1e-4) {
+                    break;
+                }
+                if (!sample_overlaps_edit_source(p, dur, src.start, src_end)) {
+                    continue;
+                }
+
+                CMTime s_start = p;
+                if (CMTIME_IS_NUMERIC(p) && CMTimeCompare(p, src.start) < 0) {
+                    s_start = src.start;
+                }
+                const bool has_dur = CMTIME_IS_NUMERIC(dur) && CMTimeCompare(dur, kCMTimeZero) > 0;
+                CMTime s_end = (has_dur && CMTIME_IS_NUMERIC(p)) ? CMTimeAdd(p, dur) : s_start;
+                if (has_dur && CMTIME_IS_NUMERIC(s_end) && CMTimeCompare(s_end, src_end) > 0) {
+                    s_end = src_end;
+                }
+                if (CMTIME_IS_NUMERIC(s_start) && CMTIME_IS_NUMERIC(s_end) &&
+                    CMTimeCompare(s_end, s_start) < 0) {
+                    s_end = s_start;
+                }
+
+                double start_sec = CMTIME_IS_NUMERIC(s_start) ? CMTimeGetSeconds(s_start) : 0.0;
+                double end_sec = CMTIME_IS_NUMERIC(s_end) ? CMTimeGetSeconds(s_end) : start_sec;
+                if (has_dst && CMTIME_IS_NUMERIC(s_start)) {
+                    CMTime mapped_start = CMTimeMapTimeFromRangeToRange(s_start, src, dst);
+                    if (CMTIME_IS_NUMERIC(mapped_start)) {
+                        start_sec = CMTimeGetSeconds(mapped_start);
+                    }
+                    if (CMTIME_IS_NUMERIC(s_end)) {
+                        CMTime mapped_end = CMTimeMapTimeFromRangeToRange(s_end, src, dst);
+                        if (CMTIME_IS_NUMERIC(mapped_end)) {
+                            end_sec = CMTimeGetSeconds(mapped_end);
+                        }
+                    }
+                }
+                if (end_sec < start_sec) {
+                    end_sec = start_sec;
+                }
+                out.push_back(VisibleFrameEntry{d, start_sec, end_sec});
+            }
+        }
+    }
+
+    // Fill any missing/zero sample durations from neighboring frame start times or fallback FPS.
+    const double fallback_dur = (fallback_fps > 0.0) ? (1.0 / fallback_fps) : 0.0;
+    for (size_t i = 0; i < out.size(); ++i) {
+        if (out[i].end_sec <= out[i].pts_sec) {
+            if (i + 1u < out.size() && out[i + 1u].pts_sec > out[i].pts_sec) {
+                out[i].end_sec = out[i + 1u].pts_sec;
+            } else if (i > 0u && out[i - 1u].end_sec > out[i - 1u].pts_sec) {
+                out[i].end_sec = out[i].pts_sec + (out[i - 1u].end_sec - out[i - 1u].pts_sec);
+            } else if (fallback_dur > 0.0) {
+                out[i].end_sec = out[i].pts_sec + fallback_dur;
+            }
+        }
+    }
+    return out;
+}
+
+// Resolve a target presentation timestamp in milliseconds to a 0-based visible frame index.
+// Returns -1 if `timestamps` is empty, `msec` is negative/non-finite, or `msec` is past EOF.
+inline int64_t find_frame_index_for_msec(
+    const std::vector<std::pair<double, double>>& timestamps,
+    double msec) noexcept {
+    if (timestamps.empty() || !std::isfinite(msec) || msec < 0.0) {
+        return -1;
+    }
+    const double target_sec = msec / 1000.0;
+    constexpr double kEps = 1e-4;
+    const double last_end = timestamps.back().second;
+    if (last_end > timestamps.back().first && target_sec > last_end + 1e-3) {
+        return -1;
+    }
+    if (target_sec <= timestamps.front().first + kEps) {
+        return 0;
+    }
+    auto it = std::upper_bound(
+        timestamps.begin(),
+        timestamps.end(),
+        target_sec + kEps,
+        [](double t, const std::pair<double, double>& entry) { return t < entry.first; });
+    if (it == timestamps.begin()) {
+        return 0;
+    }
+    return static_cast<int64_t>(std::distance(timestamps.begin(), it) - 1);
+}
 
 // -----------------------------------------------------------------------------
 // RAII read-only mmap wrapper for zero-copy, thread-safe bitstream access.

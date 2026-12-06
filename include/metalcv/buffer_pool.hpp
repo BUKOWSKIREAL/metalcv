@@ -95,8 +95,12 @@ private:
 // never overwriting an active slot).
 class DualGateBufferPool {
 public:
+    static constexpr size_t kDefaultSoftMaxIdleBytes = 64u * 1024u * 1024u;
+
     // mtl_device: optional bridged id<MTLDevice> (nullptr uses MTLCreateSystemDefaultDevice()).
-    explicit DualGateBufferPool(void* mtl_device = nullptr, size_t soft_max_slots = 64);
+    explicit DualGateBufferPool(void* mtl_device = nullptr,
+                                size_t soft_max_slots = 64,
+                                size_t soft_max_idle_bytes = kDefaultSoftMaxIdleBytes);
     ~DualGateBufferPool();
 
     DualGateBufferPool(const DualGateBufferPool&) = delete;
@@ -108,7 +112,7 @@ public:
     // Acquire a slot with capacity_bytes() >= min_bytes.
     std::shared_ptr<BufferSlot> acquire(size_t min_bytes);
 
-    // Return pool telemetry (total_slots, active_slots, reclaimed_count, allocated_count, total_bytes).
+    // Return pool telemetry (total_slots, active_slots, reclaimed_count, allocated_count, total_bytes, idle_bytes).
     PoolStats stats() const;
 
     // Release all currently reclaimable idle slots back to the OS.
@@ -117,9 +121,21 @@ public:
     void set_soft_max_slots(size_t max_slots);
     size_t soft_max_slots() const noexcept;
 
+    // Configure soft budget on reclaimable idle bytes kept warm in the pool.
+    // Excess idle slots are evicted eagerly on slot release (largest-mismatched-first while
+    // preserving same-size reuse during active acquisition).
+    void set_soft_max_idle_bytes(size_t max_idle_bytes);
+    size_t soft_max_idle_bytes() const noexcept;
+
+    // Maximum single MTLBuffer allocation supported by the Metal device (0 if unknown).
+    size_t max_buffer_bytes() const noexcept;
+
+    // Internal test hook: inject allocation failures on the next `count` acquire() calls (0 resets).
+    void debug_set_fail_next_allocs(int32_t count) noexcept;
+
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::shared_ptr<Impl> impl_;
 };
 
 }  // namespace metalcv

@@ -105,6 +105,27 @@ jobs:
           cmake --build /tmp/metalcv_cpp_smoke/build -j
           /tmp/metalcv_cpp_smoke/build/smoke
 
+          # Verify cmake --install + find_package(metalcv CONFIG REQUIRED) exports metalcv::metalcv
+          cmake -S "$GITHUB_WORKSPACE" -B /tmp/metalcv_install_build -DMETALCV_BUILD_PYTHON=OFF -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/metalcv_install_build -j
+          cmake --install /tmp/metalcv_install_build --prefix /tmp/metalcv_prefix
+
+          mkdir -p /tmp/metalcv_installed_consumer
+          cp /tmp/metalcv_cpp_smoke/main.cpp /tmp/metalcv_installed_consumer/main.cpp
+          cat <<'EOF' > /tmp/metalcv_installed_consumer/CMakeLists.txt
+          cmake_minimum_required(VERSION 3.20)
+          project(metalcv_installed_consumer LANGUAGES CXX)
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          find_package(metalcv CONFIG REQUIRED)
+          add_executable(installed_smoke main.cpp)
+          target_link_libraries(installed_smoke PRIVATE metalcv::metalcv)
+          target_compile_options(installed_smoke PRIVATE -Wall -Wextra -Werror)
+          EOF
+          cmake -S /tmp/metalcv_installed_consumer -B /tmp/metalcv_installed_consumer/build -DCMAKE_PREFIX_PATH=/tmp/metalcv_prefix
+          cmake --build /tmp/metalcv_installed_consumer/build -j
+          /tmp/metalcv_installed_consumer/build/installed_smoke
+
       - name: Run full pytest suite if Metal GPU is available
         if: matrix.python-version == '3.13'
         run: |

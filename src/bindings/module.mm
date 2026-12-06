@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -19,6 +20,7 @@
 
 #include "metalcv/buffer_pool.hpp"
 #include "metalcv/decoder.hpp"
+#include "metalcv/metal_processor.hpp"
 #include "metalcv/types.hpp"
 
 namespace nb = nanobind;
@@ -47,7 +49,9 @@ nb::object debug_create_tensor(const std::vector<int64_t>& shape,
         if (d < 0) {
             throw nb::value_error("shape dimensions must be non-negative");
         }
-        numel *= d;
+        if (!checked_mul_i64(numel, d, numel)) {
+            throw nb::value_error("shape element count overflows int64");
+        }
     }
 
     TensorDesc desc;
@@ -56,13 +60,19 @@ nb::object debug_create_tensor(const std::vector<int64_t>& shape,
     int64_t stride = 1;
     for (size_t i = shape.size(); i-- > 0;) {
         desc.strides[i] = stride;
-        stride *= std::max<int64_t>(1, shape[i]);
+        int64_t next_stride = 0;
+        if (!checked_mul_i64(stride, std::max<int64_t>(1, shape[i]), next_stride)) {
+            throw nb::value_error("tensor stride overflows int64");
+        }
+        stride = next_stride;
     }
     desc.dtype = dtype;
     desc.format = format;
     desc.layout = layout;
     desc.byte_offset = 0;
-    desc.nbytes = static_cast<size_t>(numel) * dtype_size(dtype);
+    if (!checked_mul_size(static_cast<size_t>(numel), dtype_size(dtype), desc.nbytes)) {
+        throw nb::value_error("tensor byte size overflows size_t");
+    }
     desc.device = device;
 
     std::shared_ptr<BufferSlot> slot;
@@ -116,21 +126,51 @@ NB_MODULE(_metalcv, m) {
     // -----------------------------------------------------------------------
     // Configuration & Telemetry Structs
     // -----------------------------------------------------------------------
+    auto validate_mean_arr = [](const std::array<float, 3>& mean) {
+        for (float m : mean) {
+            if (!std::isfinite(m)) {
+                throw nb::value_error("NormalizeParams mean elements must be finite");
+            }
+        }
+    };
+    auto validate_std_arr = [](const std::array<float, 3>& std_dev) {
+        for (float s : std_dev) {
+            if (!std::isfinite(s) || !(s > 0.0f)) {
+                throw nb::value_error(
+                    "NormalizeParams std elements must be finite and strictly positive");
+            }
+        }
+    };
+
     nb::class_<NormalizeParams>(m, "NormalizeParams")
         .def(nb::init<>())
         .def(
             "__init__",
-            [](NormalizeParams* self,
-               std::array<float, 3> mean,
-               std::array<float, 3> std_dev,
-               bool enabled) {
+            [validate_mean_arr, validate_std_arr](NormalizeParams* self,
+                                                  std::array<float, 3> mean,
+                                                  std::array<float, 3> std_dev,
+                                                  bool enabled) {
+                validate_mean_arr(mean);
+                validate_std_arr(std_dev);
                 new (self) NormalizeParams{mean, std_dev, enabled};
             },
             nb::arg("mean") = std::array<float, 3>{0.0f, 0.0f, 0.0f},
             nb::arg("std") = std::array<float, 3>{1.0f, 1.0f, 1.0f},
             nb::arg("enabled") = false)
-        .def_rw("mean", &NormalizeParams::mean)
-        .def_rw("std", &NormalizeParams::std)
+        .def_prop_rw(
+            "mean",
+            [](const NormalizeParams& self) { return self.mean; },
+            [validate_mean_arr](NormalizeParams& self, const std::array<float, 3>& mean) {
+                validate_mean_arr(mean);
+                self.mean = mean;
+            })
+        .def_prop_rw(
+            "std",
+            [](const NormalizeParams& self) { return self.std; },
+            [validate_std_arr](NormalizeParams& self, const std::array<float, 3>& std_dev) {
+                validate_std_arr(std_dev);
+                self.std = std_dev;
+            })
         .def_rw("enabled", &NormalizeParams::enabled)
         .def("__repr__", [](const NormalizeParams& self) {
             std::ostringstream oss;
@@ -155,9 +195,14 @@ NB_MODULE(_metalcv, m) {
                NormalizeParams normalize,
                bool auto_rotate,
                int32_t rotation) {
-                new (self) PreprocessConfig{
+                PreprocessConfig tmp{
                     width, height, format, dtype, layout, color_space, resize_mode, normalize,
                     auto_rotate, rotation};
+                std::string err;
+                if (!validate_preprocess_config(tmp, &err)) {
+                    throw nb::value_error(err.c_str());
+                }
+                new (self) PreprocessConfig(tmp);
             },
             nb::arg("width") = 0,
             nb::arg("height") = 0,
@@ -169,16 +214,64 @@ NB_MODULE(_metalcv, m) {
             nb::arg("normalize") = NormalizeParams{},
             nb::arg("auto_rotate") = true,
             nb::arg("rotation") = -1)
-        .def_rw("width", &PreprocessConfig::width)
-        .def_rw("height", &PreprocessConfig::height)
+        .def_prop_rw(
+            "width",
+            [](const PreprocessConfig& self) { return self.width; },
+            [](PreprocessConfig& self, int32_t w) {
+                if (w < 0 || w > kMaxOutputDimension) {
+                    throw nb::value_error(
+                        "PreprocessConfig width must be in [0, 32768]");
+                }
+                self.width = w;
+            })
+        .def_prop_rw(
+            "height",
+            [](const PreprocessConfig& self) { return self.height; },
+            [](PreprocessConfig& self, int32_t h) {
+                if (h < 0 || h > kMaxOutputDimension) {
+                    throw nb::value_error(
+                        "PreprocessConfig height must be in [0, 32768]");
+                }
+                self.height = h;
+            })
         .def_rw("format", &PreprocessConfig::format)
-        .def_rw("dtype", &PreprocessConfig::dtype)
+        .def_prop_rw(
+            "dtype",
+            [](const PreprocessConfig& self) { return self.dtype; },
+            [](PreprocessConfig& self, DType dt) {
+                if (self.normalize.enabled && dt == DType::UINT8) {
+                    throw nb::value_error(
+                        "Normalization is not supported with DType.UINT8; use FLOAT16 or FLOAT32");
+                }
+                self.dtype = dt;
+            })
         .def_rw("layout", &PreprocessConfig::layout)
         .def_rw("color_space", &PreprocessConfig::color_space)
         .def_rw("resize_mode", &PreprocessConfig::resize_mode)
-        .def_rw("normalize", &PreprocessConfig::normalize)
+        .def_prop_rw(
+            "normalize",
+            [](const PreprocessConfig& self) { return self.normalize; },
+            [validate_mean_arr, validate_std_arr](PreprocessConfig& self,
+                                                  const NormalizeParams& norm) {
+                validate_mean_arr(norm.mean);
+                validate_std_arr(norm.std);
+                if (norm.enabled && self.dtype == DType::UINT8) {
+                    throw nb::value_error(
+                        "Normalization is not supported with DType.UINT8; use FLOAT16 or FLOAT32");
+                }
+                self.normalize = norm;
+            })
         .def_rw("auto_rotate", &PreprocessConfig::auto_rotate)
-        .def_rw("rotation", &PreprocessConfig::rotation)
+        .def_prop_rw(
+            "rotation",
+            [](const PreprocessConfig& self) { return self.rotation; },
+            [](PreprocessConfig& self, int32_t rot) {
+                if (!is_valid_rotation_setting(rot)) {
+                    throw nb::value_error(
+                        "PreprocessConfig rotation must be -1 (auto) or one of {0, 90, 180, 270}");
+                }
+                self.rotation = rot;
+            })
         .def("effective_rotation", &PreprocessConfig::effective_rotation, nb::arg("track_rotation"))
         .def(
             "resolve_dimensions",
@@ -216,6 +309,8 @@ NB_MODULE(_metalcv, m) {
         .def_ro("frame_count", &VideoInfo::frame_count)
         .def_ro("duration_sec", &VideoInfo::duration_sec)
         .def_ro("codec", &VideoInfo::codec)
+        .def_ro("is_10bit", &VideoInfo::is_10bit)
+        .def_ro("is_hdr", &VideoInfo::is_hdr)
         .def_ro("is_hdr_10bit", &VideoInfo::is_hdr_10bit)
         .def_ro("has_hardware_decode", &VideoInfo::has_hardware_decode)
         .def_ro("rotation", &VideoInfo::rotation)
@@ -227,7 +322,9 @@ NB_MODULE(_metalcv, m) {
                 << ", frame_count=" << self.frame_count
                 << ", duration_sec=" << self.duration_sec
                 << ", codec='" << self.codec
-                << "', is_hdr_10bit=" << (self.is_hdr_10bit ? "True" : "False")
+                << "', is_10bit=" << (self.is_10bit ? "True" : "False")
+                << ", is_hdr=" << (self.is_hdr ? "True" : "False")
+                << ", is_hdr_10bit=" << (self.is_hdr_10bit ? "True" : "False")
                 << ", has_hardware_decode=" << (self.has_hardware_decode ? "True" : "False")
                 << ", rotation=" << self.rotation << ")";
             return oss.str();
@@ -255,13 +352,15 @@ NB_MODULE(_metalcv, m) {
         .def_ro("reclaimed_count", &PoolStats::reclaimed_count)
         .def_ro("allocated_count", &PoolStats::allocated_count)
         .def_ro("total_bytes", &PoolStats::total_bytes)
+        .def_ro("idle_bytes", &PoolStats::idle_bytes)
         .def("__repr__", [](const PoolStats& self) {
             std::ostringstream oss;
             oss << "PoolStats(total_slots=" << self.total_slots
                 << ", active_slots=" << self.active_slots
                 << ", reclaimed_count=" << self.reclaimed_count
                 << ", allocated_count=" << self.allocated_count
-                << ", total_bytes=" << self.total_bytes << ")";
+                << ", total_bytes=" << self.total_bytes
+                << ", idle_bytes=" << self.idle_bytes << ")";
             return oss.str();
         });
 
@@ -307,7 +406,17 @@ NB_MODULE(_metalcv, m) {
              nb::arg("frame_idx"),
              nb::call_guard<nb::gil_scoped_release>(),
              "Seek to a 0-based frame index and restart background prefetching.")
+        .def("seek_msec",
+             &StreamDecoder::seek_msec,
+             nb::arg("msec"),
+             nb::call_guard<nb::gil_scoped_release>(),
+             "Seek to a presentation timestamp in milliseconds (VFR- and edit-list-aware).")
         .def("current_frame_index", &StreamDecoder::current_frame_index)
+        .def("current_pos_msec", &StreamDecoder::current_pos_msec)
+        .def("frame_timestamp",
+             &StreamDecoder::frame_timestamp,
+             nb::arg("frame_idx"),
+             "Return (start_sec, end_sec) presentation timestamp for a visible frame index.")
         .def("close",
              &StreamDecoder::close,
              nb::call_guard<nb::gil_scoped_release>(),
@@ -327,6 +436,14 @@ NB_MODULE(_metalcv, m) {
              "Open a video file and index presentation/decode frame metadata.")
         .def("info", &RandomAccessDecoder::info, nb::rv_policy::copy)
         .def("frame_count", &RandomAccessDecoder::frame_count)
+        .def("frame_timestamp",
+             &RandomAccessDecoder::frame_timestamp,
+             nb::arg("index"),
+             "Return (start_sec, end_sec) presentation timestamp for a visible frame index.")
+        .def("frame_timestamps",
+             &RandomAccessDecoder::frame_timestamps,
+             nb::arg("indices"),
+             "Return list of (start_sec, end_sec) presentation timestamps for visible frame indices.")
         .def(
             "get_batch",
             [](RandomAccessDecoder& self,
@@ -383,7 +500,32 @@ NB_MODULE(_metalcv, m) {
         "pool_set_soft_max_slots",
         [](size_t max_slots) { DualGateBufferPool::shared().set_soft_max_slots(max_slots); },
         nb::arg("max_slots"),
+        nb::call_guard<nb::gil_scoped_release>(),
         "Set the soft maximum slot cap for the global DualGateBufferPool.");
+
+    m.def(
+        "pool_soft_max_slots",
+        []() { return DualGateBufferPool::shared().soft_max_slots(); },
+        "Return the soft maximum slot cap for the global DualGateBufferPool.");
+
+    m.def(
+        "pool_set_soft_max_idle_bytes",
+        [](size_t max_idle_bytes) {
+            DualGateBufferPool::shared().set_soft_max_idle_bytes(max_idle_bytes);
+        },
+        nb::arg("max_idle_bytes"),
+        nb::call_guard<nb::gil_scoped_release>(),
+        "Set the soft maximum reclaimable idle byte budget for the global DualGateBufferPool.");
+
+    m.def(
+        "pool_soft_max_idle_bytes",
+        []() { return DualGateBufferPool::shared().soft_max_idle_bytes(); },
+        "Return the soft maximum reclaimable idle byte budget for the global DualGateBufferPool.");
+
+    m.def(
+        "pool_max_buffer_bytes",
+        []() { return DualGateBufferPool::shared().max_buffer_bytes(); },
+        "Return the maximum single MTLBuffer allocation size supported by the Metal device.");
 
     m.def("_debug_create_tensor",
           &debug_create_tensor,
@@ -393,4 +535,19 @@ NB_MODULE(_metalcv, m) {
           nb::arg("layout") = Layout::HWC,
           nb::arg("device") = Device::METAL,
           "Internal helper: allocate a zero-initialized pooled MetalTensor for DLPack/pool testing.");
+
+    m.def(
+        "_debug_set_pool_fail_next_allocs",
+        [](int32_t count) { DualGateBufferPool::shared().debug_set_fail_next_allocs(count); },
+        nb::arg("count"),
+        "Internal test hook: inject allocation failures on the next `count` pool acquire() calls.");
+
+    m.def(
+        "_debug_inject_metal_error",
+        [](int32_t count, const std::string& msg) {
+            MetalProcessor::shared().debug_inject_completion_error(count, msg);
+        },
+        nb::arg("count"),
+        nb::arg("message") = "Injected Metal command buffer error",
+        "Internal test hook: inject an async Metal command buffer error on the next `count` tickets.");
 }

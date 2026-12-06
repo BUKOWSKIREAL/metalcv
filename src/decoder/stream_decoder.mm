@@ -17,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -84,22 +85,9 @@ struct PrefetchedFrame {
     std::shared_ptr<BufferSlot> slot;
     TensorDesc desc;
     uint64_t ticket = 0;
+    double pts_sec = 0.0;
+    bool has_pts = false;
 };
-
-const VideoInfo& empty_video_info() {
-    static const VideoInfo kEmpty{};
-    return kEmpty;
-}
-
-const PreprocessConfig& empty_config() {
-    static const PreprocessConfig kEmpty{};
-    return kEmpty;
-}
-
-const std::string& empty_string() {
-    static const std::string kEmpty{};
-    return kEmpty;
-}
 
 size_t detect_hardware_stream_workers() noexcept {
     const size_t engines = detail::detect_hardware_media_engines();
@@ -178,29 +166,6 @@ bool track_has_simple_untrimmed_edits(AVAssetTrack* track,
     return true;
 }
 
-bool sample_overlaps_edit_source(CMTime pts,
-                                 CMTime dur,
-                                 CMTime src_start,
-                                 CMTime src_end) noexcept {
-    if (!CMTIME_IS_NUMERIC(pts) || !CMTIME_IS_NUMERIC(src_start) || !CMTIME_IS_NUMERIC(src_end)) {
-        return true;
-    }
-    const double p = CMTimeGetSeconds(pts);
-    const double d = (CMTIME_IS_NUMERIC(dur) && CMTimeGetSeconds(dur) > 0.0)
-                         ? CMTimeGetSeconds(dur)
-                         : 0.0;
-    const double s0 = CMTimeGetSeconds(src_start);
-    const double s1 = CMTimeGetSeconds(src_end);
-    constexpr double kEps = 1e-4;
-    if (p >= s1 - kEps) {
-        return false;
-    }
-    if (d > 0.0) {
-        return (p + d) > (s0 + kEps);
-    }
-    return p >= (s0 - kEps);
-}
-
 AVSampleCursor* find_first_sample_in_edit_source(AVAssetTrack* track,
                                                  CMTime src_start,
                                                  CMTime src_end) {
@@ -222,7 +187,7 @@ AVSampleCursor* find_first_sample_in_edit_source(AVAssetTrack* track,
         }
     }
     // Advance past any samples strictly before src_start.
-    while (!sample_overlaps_edit_source(
+    while (!detail::sample_overlaps_edit_source(
                cur.presentationTimeStamp, cur.currentSampleDuration, src_start, src_end)) {
         if (CMTIME_IS_NUMERIC(cur.presentationTimeStamp) &&
             CMTimeGetSeconds(cur.presentationTimeStamp) >= s1 - 1e-4) {
@@ -275,7 +240,7 @@ int64_t count_edited_track_frames(AVAssetTrack* track) {
         [head stepInPresentationOrderByCount:-1000000000LL];
         int64_t trimmed_head = 0;
         while (trimmed_head < total_raw &&
-               !sample_overlaps_edit_source(
+               !detail::sample_overlaps_edit_source(
                    head.presentationTimeStamp, head.currentSampleDuration, src.start, src_end)) {
             if (CMTIME_IS_NUMERIC(head.presentationTimeStamp) &&
                 CMTimeGetSeconds(head.presentationTimeStamp) >= s1 - 1e-4) {
@@ -291,7 +256,7 @@ int64_t count_edited_track_frames(AVAssetTrack* track) {
         [tail stepInPresentationOrderByCount:1000000000LL];
         int64_t trimmed_tail = 0;
         while (trimmed_head + trimmed_tail < total_raw &&
-               !sample_overlaps_edit_source(
+               !detail::sample_overlaps_edit_source(
                    tail.presentationTimeStamp, tail.currentSampleDuration, src.start, src_end)) {
             ++trimmed_tail;
             if ([tail stepInPresentationOrderByCount:-1] == 0) {
@@ -313,7 +278,7 @@ int64_t count_edited_track_frames(AVAssetTrack* track) {
         const CMTime src_end = CMTimeAdd(src.start, src.duration);
         AVSampleCursor* cur = find_first_sample_in_edit_source(track, src.start, src_end);
         while (cur != nil &&
-               sample_overlaps_edit_source(
+               detail::sample_overlaps_edit_source(
                    cur.presentationTimeStamp, cur.currentSampleDuration, src.start, src_end)) {
             ++total_edited;
             if ([cur stepInPresentationOrderByCount:1] == 0) {
@@ -322,6 +287,57 @@ int64_t count_edited_track_frames(AVAssetTrack* track) {
         }
     }
     return total_edited;
+}
+
+std::vector<std::pair<double, double>> build_fallback_frame_timestamps(
+    AVAssetTrack* track, double fallback_fps) {
+    std::vector<std::pair<double, double>> result;
+    if (!track) {
+        return result;
+    }
+    AVSampleCursor* scan = [track makeSampleCursorAtFirstSampleInDecodeOrder];
+    if (scan == nil) {
+        return result;
+    }
+    struct RawTiming {
+        CMTime pts = kCMTimeInvalid;
+        CMTime dur = kCMTimeInvalid;
+    };
+    std::vector<RawTiming> raw;
+    raw.reserve(256);
+    while (true) {
+        @autoreleasepool {
+            for (int chunk = 0; chunk < 1024; ++chunk) {
+                raw.push_back(RawTiming{scan.presentationTimeStamp, scan.currentSampleDuration});
+                if ([scan stepInDecodeOrderByCount:1] == 0) {
+                    goto fallback_scan_done;
+                }
+            }
+        }
+    }
+fallback_scan_done:
+    if (raw.empty()) {
+        return result;
+    }
+    std::vector<int64_t> pts_order(raw.size());
+    std::iota(pts_order.begin(), pts_order.end(), int64_t{0});
+    std::stable_sort(pts_order.begin(), pts_order.end(), [&](int64_t a, int64_t b) {
+        return CMTimeCompare(raw[static_cast<size_t>(a)].pts,
+                             raw[static_cast<size_t>(b)].pts) < 0;
+    });
+    std::vector<detail::VisibleFrameEntry> visible = detail::build_visible_frames(
+        track,
+        pts_order,
+        [&](int64_t d) {
+            const RawTiming& t = raw[static_cast<size_t>(d)];
+            return std::pair<CMTime, CMTime>{t.pts, t.dur};
+        },
+        fallback_fps);
+    result.reserve(visible.size());
+    for (const auto& vf : visible) {
+        result.emplace_back(vf.pts_sec, vf.end_sec);
+    }
+    return result;
 }
 
 bool locate_edited_frame_times(AVAssetTrack* track,
@@ -373,7 +389,7 @@ bool locate_edited_frame_times(AVAssetTrack* track,
                 if (frame_idx > 0 && [cur stepInPresentationOrderByCount:frame_idx] < frame_idx) {
                     return false;
                 }
-                if (!sample_overlaps_edit_source(
+                if (!detail::sample_overlaps_edit_source(
                         cur.presentationTimeStamp, cur.currentSampleDuration, seg_src.start, src_end)) {
                     return false;
                 }
@@ -393,7 +409,7 @@ bool locate_edited_frame_times(AVAssetTrack* track,
                 const CMTime src_end = CMTimeAdd(src.start, src.duration);
                 AVSampleCursor* cur = find_first_sample_in_edit_source(track, src.start, src_end);
                 while (cur != nil &&
-                       sample_overlaps_edit_source(
+                       detail::sample_overlaps_edit_source(
                            cur.presentationTimeStamp, cur.currentSampleDuration, src.start, src_end)) {
                     if (rem == 0) {
                         target_cursor = cur;
@@ -463,6 +479,15 @@ bool locate_edited_frame_times(AVAssetTrack* track,
 
 struct StreamDecoder::Impl {
     // -------------------------------------------------------------------------
+    // Lock Hierarchy (strictly ordered to prevent deadlocks):
+    //   1. op_mutex    (serializes open / read_next / seek / close)
+    //   2. state_mutex / queue_mutex
+    //   3. meta_mutex  (leaf lock protecting info, cfg, frame_timestamps, last_error)
+    // -------------------------------------------------------------------------
+    mutable std::mutex op_mutex;
+    mutable std::mutex meta_mutex;
+
+    // -------------------------------------------------------------------------
     // Shared Asset / Config State
     // -------------------------------------------------------------------------
     AVURLAsset* asset = nil;
@@ -475,10 +500,55 @@ struct StreamDecoder::Impl {
     CFStringRef explicit_color_primaries = nullptr;
     CFStringRef explicit_transfer_function = nullptr;
     int32_t prefetch_depth = 4;
-    bool opened = false;
+    std::atomic<bool> opened{false};
     bool use_direct_vt = false;
     std::string last_error;
     std::atomic<int64_t> current_frame_idx{0};
+    std::atomic<double> current_pos_msec_val{0.0};
+    // Visible presentation [start_sec, end_sec] per user frame index (both Direct VT and AVAssetReader).
+    std::vector<std::pair<double, double>> frame_timestamps;
+
+    void set_last_error(const std::string& msg) {
+        std::lock_guard<std::mutex> lk(meta_mutex);
+        last_error = msg;
+    }
+
+    void clear_last_error() {
+        std::lock_guard<std::mutex> lk(meta_mutex);
+        last_error.clear();
+    }
+
+    std::string get_last_error() const {
+        std::lock_guard<std::mutex> lk(meta_mutex);
+        return last_error;
+    }
+
+    VideoInfo get_info_snapshot() const {
+        std::lock_guard<std::mutex> lk(meta_mutex);
+        return info;
+    }
+
+    PreprocessConfig get_config_snapshot() const {
+        std::lock_guard<std::mutex> lk(meta_mutex);
+        return cfg;
+    }
+
+    void update_pos_msec_for_index(int64_t idx) noexcept {
+        std::lock_guard<std::mutex> lk(meta_mutex);
+        if (!frame_timestamps.empty()) {
+            const int64_t clamped = std::clamp<int64_t>(
+                idx, 0, static_cast<int64_t>(frame_timestamps.size()) - 1);
+            current_pos_msec_val.store(
+                frame_timestamps[static_cast<size_t>(clamped)].first * 1000.0,
+                std::memory_order_release);
+        } else if (info.fps > 0.0 && idx >= 0) {
+            current_pos_msec_val.store(
+                1000.0 * static_cast<double>(idx) / info.fps,
+                std::memory_order_release);
+        } else {
+            current_pos_msec_val.store(0.0, std::memory_order_release);
+        }
+    }
 
     // -------------------------------------------------------------------------
     // Fast Path: Direct Zero-Copy mmap + Parallel Open-GOP VTDecompressionSession
@@ -519,6 +589,7 @@ struct StreamDecoder::Impl {
 
     void record_direct_error_locked(int64_t err_pts, const std::string& msg) {
         if (err_pts < 0) err_pts = 0;
+        std::lock_guard<std::mutex> mlk(meta_mutex);
         if (err_pts < direct_error_pts) {
             direct_error_pts = err_pts;
             last_error = msg;
@@ -540,58 +611,79 @@ struct StreamDecoder::Impl {
     bool eof = false;
     std::vector<uint64_t> pending_tickets;
     CMTime min_output_pts = kCMTimeInvalid;
+    std::vector<std::pair<double, double>> empty_edit_ranges;
 
     ~Impl() { close(); }
 
     // -------------------------------------------------------------------------
-    // Shared Metal Enqueue Helper for a CVPixelBuffer
+    // Shared Metal Enqueue Helper for a CVPixelBuffer (exception-safe)
     // -------------------------------------------------------------------------
     bool dispatch_pb_to_metal(CVPixelBufferRef pb,
                               std::shared_ptr<BufferSlot>& out_slot,
                               TensorDesc& out_desc,
-                              uint64_t& out_ticket) {
-        CGRect clean_rect = CVImageBufferGetCleanRect(pb);
-        const int32_t src_w =
-            (clean_rect.size.width > 0.0)
-                ? static_cast<int32_t>(std::lround(clean_rect.size.width))
-                : static_cast<int32_t>(CVPixelBufferGetWidth(pb));
-        const int32_t src_h =
-            (clean_rect.size.height > 0.0)
-                ? static_cast<int32_t>(std::lround(clean_rect.size.height))
-                : static_cast<int32_t>(CVPixelBufferGetHeight(pb));
+                              uint64_t& out_ticket,
+                              std::string& out_error) noexcept {
+        try {
+            CGRect clean_rect = CVImageBufferGetCleanRect(pb);
+            const int32_t src_w =
+                (clean_rect.size.width > 0.0)
+                    ? static_cast<int32_t>(std::lround(clean_rect.size.width))
+                    : static_cast<int32_t>(CVPixelBufferGetWidth(pb));
+            const int32_t src_h =
+                (clean_rect.size.height > 0.0)
+                    ? static_cast<int32_t>(std::lround(clean_rect.size.height))
+                    : static_cast<int32_t>(CVPixelBufferGetHeight(pb));
 
-        const bool swap_wh = (cfg.rotation == 90 || cfg.rotation == 270);
-        const int32_t oriented_w = swap_wh ? src_h : src_w;
-        const int32_t oriented_h = swap_wh ? src_w : src_h;
+            const bool swap_wh = (cfg.rotation == 90 || cfg.rotation == 270);
+            const int32_t oriented_w = swap_wh ? src_h : src_w;
+            const int32_t oriented_h = swap_wh ? src_w : src_h;
 
-        int32_t out_w = 0;
-        int32_t out_h = 0;
-        cfg.resolve_dimensions(oriented_w, oriented_h, out_w, out_h);
+            int32_t out_w = 0;
+            int32_t out_h = 0;
+            cfg.resolve_dimensions(oriented_w, oriented_h, out_w, out_h);
+            if (out_w <= 0 || out_h <= 0 ||
+                out_w > kMaxOutputDimension || out_h > kMaxOutputDimension) {
+                out_error = "Resolved output frame dimensions exceed supported bounds";
+                return false;
+            }
 
-        PreprocessConfig frame_cfg = cfg;
-        frame_cfg.width = out_w;
-        frame_cfg.height = out_h;
-        const size_t frame_bytes = frame_cfg.frame_bytes(out_w, out_h);
+            PreprocessConfig frame_cfg = cfg;
+            frame_cfg.width = out_w;
+            frame_cfg.height = out_h;
+            size_t frame_bytes = 0;
+            if (!frame_cfg.try_frame_bytes(out_w, out_h, frame_bytes)) {
+                out_error = "Output frame byte size overflows size_t";
+                return false;
+            }
 
-        std::shared_ptr<BufferSlot> slot = DualGateBufferPool::shared().acquire(frame_bytes);
-        if (!slot) {
+            std::shared_ptr<BufferSlot> slot = DualGateBufferPool::shared().acquire(frame_bytes);
+            if (!slot) {
+                out_error = "Failed to acquire BufferSlot from DualGateBufferPool";
+                return false;
+            }
+
+            detail::patch_guessed_color_attachments(
+                pb, explicit_ycbcr_matrix, explicit_color_primaries, explicit_transfer_function);
+
+            const uint64_t ticket = MetalProcessor::shared().enqueue_frame(
+                pb, frame_cfg, slot, /*dst_elem_offset=*/0, nullptr);
+            if (ticket == 0) {
+                out_error = "MetalProcessor::enqueue_frame failed";
+                return false;
+            }
+
+            out_slot = std::move(slot);
+            out_desc = TensorDesc::make_frame(
+                out_h, out_w, frame_cfg.format, frame_cfg.dtype, frame_cfg.layout, Device::METAL);
+            out_ticket = ticket;
+            return true;
+        } catch (const std::exception& e) {
+            out_error = e.what();
+            return false;
+        } catch (...) {
+            out_error = "Unknown error dispatching frame to Metal";
             return false;
         }
-
-        detail::patch_guessed_color_attachments(
-            pb, explicit_ycbcr_matrix, explicit_color_primaries, explicit_transfer_function);
-
-        const uint64_t ticket = MetalProcessor::shared().enqueue_frame(
-            pb, frame_cfg, slot, /*dst_elem_offset=*/0, nullptr);
-        if (ticket == 0) {
-            return false;
-        }
-
-        out_slot = std::move(slot);
-        out_desc = TensorDesc::make_frame(
-            out_h, out_w, frame_cfg.format, frame_cfg.dtype, frame_cfg.layout, Device::METAL);
-        out_ticket = ticket;
-        return true;
     }
 
     // -------------------------------------------------------------------------
@@ -613,102 +705,130 @@ struct StreamDecoder::Impl {
             return;
         }
 
-        if (status != noErr || imageBuffer == nullptr ||
-            (infoFlags & kVTDecodeInfo_FrameDropped) != 0) {
-            std::lock_guard<std::mutex> lk(self->state_mutex);
-            self->record_direct_error_locked(
-                pts_idx,
-                "VideoToolbox stream decode error (pts_idx=" + std::to_string(pts_idx) +
-                    ", OSStatus=" + std::to_string(static_cast<int>(status)) + ")");
-            self->state_cv.notify_all();
-            return;
-        }
-
-        bool dispatch_now = false;
-        {
-            std::unique_lock<std::mutex> lk(self->state_mutex);
-            if (self->direct_stop || pts_idx >= self->direct_error_pts ||
-                pts_idx < self->min_output_pts_idx) {
-                return;
-            }
-            const int64_t d_delivered = self->pts_to_decode[static_cast<size_t>(pts_idx)];
-            const size_t g_delivered = self->sample_owner_gop[static_cast<size_t>(d_delivered)];
-            if (g_delivered < self->gop_max_delivered_pts.size() &&
-                pts_idx > self->gop_max_delivered_pts[g_delivered]) {
-                self->gop_max_delivered_pts[g_delivered] = pts_idx;
-            }
-            if (pts_idx > self->single_max_delivered_pts) {
-                self->single_max_delivered_pts = pts_idx;
-            }
-            const size_t ridx = static_cast<size_t>(pts_idx) & kStreamRingMask;
-            // Wait if ring slot from kStreamRingSize frames ago hasn't been popped yet.
-            if (self->ring[ridx].state != RingSlotState::Empty) {
-                self->state_cv.wait(lk, [&]() {
-                    return self->direct_stop || pts_idx >= self->direct_error_pts ||
-                           self->ring[ridx].state == RingSlotState::Empty;
-                });
-                if (self->direct_stop || pts_idx >= self->direct_error_pts) {
-                    return;
-                }
-            }
-
-            if (pts_idx < self->consumer_next_pts + self->direct_metal_window) {
-                // Reserve slot as Dispatching so no concurrent thread can ever collide on ridx.
-                self->ring[ridx].state = RingSlotState::Dispatching;
-                self->ring[ridx].pts_idx = pts_idx;
-                dispatch_now = true;
-            } else {
-                CFRetain(imageBuffer);
-                self->ring[ridx].state = RingSlotState::StagedPB;
-                self->ring[ridx].pts_idx = pts_idx;
-                self->ring[ridx].pb = imageBuffer;
-                self->staged_pb_count.fetch_add(1, std::memory_order_acq_rel);
-                self->state_cv.notify_all();
-                return;
-            }
-        }
-
-        if (dispatch_now) {
-            @autoreleasepool {
-                std::shared_ptr<BufferSlot> slot;
-                TensorDesc desc;
-                uint64_t ticket = 0;
-                const bool ok = self->dispatch_pb_to_metal(imageBuffer, slot, desc, ticket);
-
+        try {
+            if (status != noErr || imageBuffer == nullptr ||
+                (infoFlags & kVTDecodeInfo_FrameDropped) != 0) {
                 std::lock_guard<std::mutex> lk(self->state_mutex);
-                const size_t ridx = static_cast<size_t>(pts_idx) & kStreamRingMask;
-                if (!ok) {
-                    if (self->ring[ridx].state == RingSlotState::Dispatching &&
-                        self->ring[ridx].pts_idx == pts_idx) {
-                        self->ring[ridx].state = RingSlotState::Empty;
-                        self->ring[ridx].pts_idx = -1;
-                    }
-                    self->record_direct_error_locked(
-                        pts_idx, "MetalProcessor::enqueue_frame failed during streaming");
-                    self->state_cv.notify_all();
-                    return;
-                }
-                if (self->direct_stop || pts_idx >= self->direct_error_pts) {
-                    if (self->ring[ridx].state == RingSlotState::Dispatching &&
-                        self->ring[ridx].pts_idx == pts_idx) {
-                        self->ring[ridx].state = RingSlotState::Empty;
-                        self->ring[ridx].pts_idx = -1;
-                    }
-                    self->orphan_tickets.push_back(ticket);
-                    self->state_cv.notify_all();
-                    return;
-                }
-                if (self->ring[ridx].state == RingSlotState::Dispatching &&
-                    self->ring[ridx].pts_idx == pts_idx) {
-                    self->ring[ridx].state = RingSlotState::InMetal;
-                    self->ring[ridx].buffer = std::move(slot);
-                    self->ring[ridx].desc = std::move(desc);
-                    self->ring[ridx].ticket = ticket;
-                } else {
-                    self->orphan_tickets.push_back(ticket);
-                }
+                self->record_direct_error_locked(
+                    pts_idx,
+                    "VideoToolbox stream decode error (pts_idx=" + std::to_string(pts_idx) +
+                        ", OSStatus=" + std::to_string(static_cast<int>(status)) + ")");
                 self->state_cv.notify_all();
+                return;
             }
+
+            bool dispatch_now = false;
+            {
+                std::unique_lock<std::mutex> lk(self->state_mutex);
+                if (self->direct_stop || pts_idx >= self->direct_error_pts ||
+                    pts_idx < self->min_output_pts_idx) {
+                    return;
+                }
+                const int64_t d_delivered = self->pts_to_decode[static_cast<size_t>(pts_idx)];
+                const size_t g_delivered = self->sample_owner_gop[static_cast<size_t>(d_delivered)];
+                if (g_delivered < self->gop_max_delivered_pts.size() &&
+                    pts_idx > self->gop_max_delivered_pts[g_delivered]) {
+                    self->gop_max_delivered_pts[g_delivered] = pts_idx;
+                }
+                if (pts_idx > self->single_max_delivered_pts) {
+                    self->single_max_delivered_pts = pts_idx;
+                }
+                const size_t ridx = static_cast<size_t>(pts_idx) & kStreamRingMask;
+                // Wait if ring slot from kStreamRingSize frames ago hasn't been popped yet.
+                if (self->ring[ridx].state != RingSlotState::Empty) {
+                    self->state_cv.wait(lk, [&]() {
+                        return self->direct_stop || pts_idx >= self->direct_error_pts ||
+                               self->ring[ridx].state == RingSlotState::Empty;
+                    });
+                    if (self->direct_stop || pts_idx >= self->direct_error_pts) {
+                        return;
+                    }
+                }
+
+                if (pts_idx < self->consumer_next_pts + self->direct_metal_window) {
+                    // Reserve slot as Dispatching so no concurrent thread can ever collide on ridx.
+                    self->ring[ridx].state = RingSlotState::Dispatching;
+                    self->ring[ridx].pts_idx = pts_idx;
+                    dispatch_now = true;
+                } else {
+                    CFRetain(imageBuffer);
+                    self->ring[ridx].state = RingSlotState::StagedPB;
+                    self->ring[ridx].pts_idx = pts_idx;
+                    self->ring[ridx].pb = imageBuffer;
+                    self->staged_pb_count.fetch_add(1, std::memory_order_acq_rel);
+                    self->state_cv.notify_all();
+                    return;
+                }
+            }
+
+            if (dispatch_now) {
+                @autoreleasepool {
+                    std::shared_ptr<BufferSlot> slot;
+                    TensorDesc desc;
+                    uint64_t ticket = 0;
+                    std::string dispatch_err;
+                    const bool ok = self->dispatch_pb_to_metal(
+                        imageBuffer, slot, desc, ticket, dispatch_err);
+
+                    std::lock_guard<std::mutex> lk(self->state_mutex);
+                    const size_t ridx = static_cast<size_t>(pts_idx) & kStreamRingMask;
+                    if (!ok) {
+                        if (self->ring[ridx].state == RingSlotState::Dispatching &&
+                            self->ring[ridx].pts_idx == pts_idx) {
+                            self->ring[ridx].state = RingSlotState::Empty;
+                            self->ring[ridx].pts_idx = -1;
+                        }
+                        self->record_direct_error_locked(
+                            pts_idx,
+                            dispatch_err.empty()
+                                ? "MetalProcessor::enqueue_frame failed during streaming"
+                                : dispatch_err);
+                        self->state_cv.notify_all();
+                        return;
+                    }
+                    if (self->direct_stop || pts_idx >= self->direct_error_pts) {
+                        if (self->ring[ridx].state == RingSlotState::Dispatching &&
+                            self->ring[ridx].pts_idx == pts_idx) {
+                            self->ring[ridx].state = RingSlotState::Empty;
+                            self->ring[ridx].pts_idx = -1;
+                        }
+                        self->orphan_tickets.push_back(ticket);
+                        self->state_cv.notify_all();
+                        return;
+                    }
+                    if (self->ring[ridx].state == RingSlotState::Dispatching &&
+                        self->ring[ridx].pts_idx == pts_idx) {
+                        self->ring[ridx].state = RingSlotState::InMetal;
+                        self->ring[ridx].buffer = std::move(slot);
+                        self->ring[ridx].desc = std::move(desc);
+                        self->ring[ridx].ticket = ticket;
+                    } else {
+                        self->orphan_tickets.push_back(ticket);
+                    }
+                    self->state_cv.notify_all();
+                }
+            }
+        } catch (const std::exception& e) {
+            std::lock_guard<std::mutex> lk(self->state_mutex);
+            const size_t ridx = static_cast<size_t>(pts_idx) & kStreamRingMask;
+            if (self->ring[ridx].state == RingSlotState::Dispatching &&
+                self->ring[ridx].pts_idx == pts_idx) {
+                self->ring[ridx].state = RingSlotState::Empty;
+                self->ring[ridx].pts_idx = -1;
+            }
+            self->record_direct_error_locked(pts_idx, e.what());
+            self->state_cv.notify_all();
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(self->state_mutex);
+            const size_t ridx = static_cast<size_t>(pts_idx) & kStreamRingMask;
+            if (self->ring[ridx].state == RingSlotState::Dispatching &&
+                self->ring[ridx].pts_idx == pts_idx) {
+                self->ring[ridx].state = RingSlotState::Empty;
+                self->ring[ridx].pts_idx = -1;
+            }
+            self->record_direct_error_locked(
+                pts_idx, "Unknown exception in VideoToolbox stream callback");
+            self->state_cv.notify_all();
         }
     }
 
@@ -758,7 +878,8 @@ struct StreamDecoder::Impl {
             session_fmt_idx = 0u;
         }
 
-        auto ensure_session = [&](CMFormatDescriptionRef fmt_desc, uint16_t fmt_idx) -> bool {
+        try {
+            auto ensure_session = [&](CMFormatDescriptionRef fmt_desc, uint16_t fmt_idx) -> bool {
             if (!fmt_desc) return false;
             if (session != nullptr &&
                 (session_fmt_idx == fmt_idx ||
@@ -1178,6 +1299,15 @@ struct StreamDecoder::Impl {
                 }
             }
         }
+        } catch (const std::exception& e) {
+            std::lock_guard<std::mutex> lk(state_mutex);
+            record_direct_error_locked(0, std::string("Stream worker error: ") + e.what());
+            state_cv.notify_all();
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(state_mutex);
+            record_direct_error_locked(0, "Unknown exception in stream worker thread");
+            state_cv.notify_all();
+        }
 
         if (session != nullptr) {
             VTDecompressionSessionWaitForAsynchronousFrames(session);
@@ -1245,7 +1375,7 @@ struct StreamDecoder::Impl {
         auto& processor = MetalProcessor::shared();
         for (uint64_t t : tickets_to_wait) {
             if (t != 0) {
-                processor.wait_ticket(t);
+                (void)processor.wait_ticket(t);
             }
         }
     }
@@ -1312,7 +1442,8 @@ struct StreamDecoder::Impl {
                 std::shared_ptr<BufferSlot> slot;
                 TensorDesc desc;
                 uint64_t ticket = 0;
-                const bool ok = dispatch_pb_to_metal(pb, slot, desc, ticket);
+                std::string dispatch_err;
+                const bool ok = dispatch_pb_to_metal(pb, slot, desc, ticket, dispatch_err);
                 CFRelease(pb);
 
                 std::lock_guard<std::mutex> lk(state_mutex);
@@ -1323,7 +1454,10 @@ struct StreamDecoder::Impl {
                         ring[ridx].pts_idx = -1;
                     }
                     record_direct_error_locked(
-                        p, "MetalProcessor::enqueue_frame failed pumping staged frame");
+                        p,
+                        dispatch_err.empty()
+                            ? "MetalProcessor::enqueue_frame failed pumping staged frame"
+                            : dispatch_err);
                     state_cv.notify_all();
                     continue;
                 }
@@ -1442,9 +1576,17 @@ struct StreamDecoder::Impl {
 
         if (staged_pb != nullptr) {
             @autoreleasepool {
-                const bool ok = dispatch_pb_to_metal(staged_pb, slot, desc, ticket);
+                std::string dispatch_err;
+                const bool ok = dispatch_pb_to_metal(staged_pb, slot, desc, ticket, dispatch_err);
                 CFRelease(staged_pb);
                 if (!ok) {
+                    std::lock_guard<std::mutex> lk(state_mutex);
+                    record_direct_error_locked(
+                        target_p,
+                        dispatch_err.empty()
+                            ? "MetalProcessor::enqueue_frame failed"
+                            : dispatch_err);
+                    state_cv.notify_all();
                     return false;
                 }
             }
@@ -1453,10 +1595,18 @@ struct StreamDecoder::Impl {
         // Overlap: kick off Metal for the next frame entering the prefetch window BEFORE waiting!
         pump_staged_to_metal(target_p + 1, target_p + 1 + direct_metal_window);
 
-        MetalProcessor::shared().wait_ticket(ticket);
+        std::string gpu_err;
+        if (!MetalProcessor::shared().wait_ticket(ticket, &gpu_err)) {
+            std::lock_guard<std::mutex> lk(state_mutex);
+            record_direct_error_locked(
+                target_p, gpu_err.empty() ? "Metal command buffer execution failed" : gpu_err);
+            state_cv.notify_all();
+            return false;
+        }
 
         out_slot = std::move(slot);
         out_desc = std::move(desc);
+        update_pos_msec_for_index(target_p);
         current_frame_idx.fetch_add(1, std::memory_order_acq_rel);
         return true;
     }
@@ -1601,6 +1751,27 @@ struct StreamDecoder::Impl {
         });
         for (size_t p = 0; p < n; ++p) {
             table[static_cast<size_t>(pts_map[p])].pts_idx = static_cast<int64_t>(p);
+        }
+
+        // Build visible presentation timestamps once from this scan (retained even if
+        // track_has_simple_untrimmed_edits falls back to AVAssetReader, avoiding a second scan).
+        {
+            std::vector<detail::VisibleFrameEntry> visible = detail::build_visible_frames(
+                new_track,
+                pts_map,
+                [&](int64_t d) {
+                    const StreamSampleMeta& s = table[static_cast<size_t>(d)];
+                    return std::pair<CMTime, CMTime>{s.pts, s.duration};
+                },
+                analysis.info.fps);
+            {
+                std::lock_guard<std::mutex> mlk(meta_mutex);
+                frame_timestamps.clear();
+                frame_timestamps.reserve(visible.size());
+                for (const auto& vf : visible) {
+                    frame_timestamps.emplace_back(vf.pts_sec, vf.end_sec);
+                }
+            }
         }
 
         // Check edit lists against actual first/last sample PTS + duration.
@@ -1780,7 +1951,8 @@ struct StreamDecoder::Impl {
                 } else {
                     // Large output tensors (e.g. 24 MB 4K RGB24 or 64 MB RGBA F32): keep only
                     // prefetch_depth output BufferSlots in DualGateBufferPool and cap raw YUV window.
-                    const int64_t bytes_per_yuv_px = analysis.info.is_hdr_10bit ? 3LL : 2LL;
+                    const int64_t bytes_per_yuv_px =
+                        (analysis.info.is_10bit || analysis.info.is_hdr) ? 3LL : 2LL;
                     const int64_t approx_pb_bytes =
                         std::max<int64_t>(1, (pixels * bytes_per_yuv_px * 3) / 4);
                     const int64_t mem_cap_frames = (800LL * 1024LL * 1024LL) / approx_pb_bytes;
@@ -1839,7 +2011,7 @@ struct StreamDecoder::Impl {
         auto& processor = MetalProcessor::shared();
         for (uint64_t t : tickets_to_wait) {
             if (t != 0) {
-                processor.wait_ticket(t);
+                (void)processor.wait_ticket(t);
             }
         }
 
@@ -1861,9 +2033,9 @@ struct StreamDecoder::Impl {
             NSError* err = nil;
             AVAssetReader* new_reader = [AVAssetReader assetReaderWithAsset:asset error:&err];
             if (!new_reader || err != nil) {
-                last_error = std::string("Failed to create AVAssetReader: ") +
-                             (err && err.localizedDescription ? err.localizedDescription.UTF8String
-                                                              : "unknown error");
+                set_last_error(std::string("Failed to create AVAssetReader: ") +
+                               (err && err.localizedDescription ? err.localizedDescription.UTF8String
+                                                                : "unknown error"));
                 return false;
             }
 
@@ -1873,13 +2045,13 @@ struct StreamDecoder::Impl {
                 [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:track
                                                            outputSettings:pixel_attrs];
             if (!new_output) {
-                last_error = "Failed to create AVAssetReaderTrackOutput";
+                set_last_error("Failed to create AVAssetReaderTrackOutput");
                 return false;
             }
             new_output.alwaysCopiesSampleData = NO;
 
             if (![new_reader canAddOutput:new_output]) {
-                last_error = "AVAssetReader cannot add video track output";
+                set_last_error("AVAssetReader cannot add video track output");
                 return false;
             }
             [new_reader addOutput:new_output];
@@ -1900,10 +2072,10 @@ struct StreamDecoder::Impl {
 
             if (![new_reader startReading]) {
                 NSError* start_err = new_reader.error;
-                last_error = std::string("AVAssetReader failed to start reading: ") +
-                             (start_err && start_err.localizedDescription
-                                  ? start_err.localizedDescription.UTF8String
-                                  : "unknown error");
+                set_last_error(std::string("AVAssetReader failed to start reading: ") +
+                               (start_err && start_err.localizedDescription
+                                    ? start_err.localizedDescription.UTF8String
+                                    : "unknown error"));
                 return false;
             }
 
@@ -1928,118 +2100,152 @@ struct StreamDecoder::Impl {
         auto& pool = DualGateBufferPool::shared();
         CMTime trim_pts = min_output_pts;
 
-        while (true) {
-            {
-                std::unique_lock<std::mutex> lock(queue_mutex);
-                queue_cv.wait(lock, [this]() {
-                    return stop_requested ||
-                           queue.size() < static_cast<size_t>(prefetch_depth);
-                });
-                if (stop_requested) {
-                    break;
-                }
-            }
+        auto fail_producer = [&](const std::string& msg) {
+            std::lock_guard<std::mutex> lock(queue_mutex);
+            set_last_error(msg);
+            eof = true;
+            queue_cv.notify_all();
+        };
 
-            @autoreleasepool {
-                CMSampleBufferRef sbuf = [output copyNextSampleBuffer];
-                if (sbuf == nullptr) {
-                    std::lock_guard<std::mutex> lock(queue_mutex);
-                    if (reader != nil && reader.status == AVAssetReaderStatusFailed) {
-                        NSError* err = reader.error;
-                        last_error = std::string("AVAssetReader failed while decoding: ") +
-                                     (err && err.localizedDescription
-                                          ? err.localizedDescription.UTF8String
-                                          : "unknown error");
+        try {
+            while (true) {
+                {
+                    std::unique_lock<std::mutex> lock(queue_mutex);
+                    queue_cv.wait(lock, [this]() {
+                        return stop_requested ||
+                               queue.size() < static_cast<size_t>(prefetch_depth);
+                    });
+                    if (stop_requested) {
+                        break;
                     }
-                    eof = true;
-                    queue_cv.notify_all();
-                    break;
                 }
 
-                if (CMTIME_IS_VALID(trim_pts)) {
+                @autoreleasepool {
+                    CMSampleBufferRef sbuf = [output copyNextSampleBuffer];
+                    if (sbuf == nullptr) {
+                        std::lock_guard<std::mutex> lock(queue_mutex);
+                        if (reader != nil && reader.status == AVAssetReaderStatusFailed) {
+                            NSError* err = reader.error;
+                            set_last_error(std::string("AVAssetReader failed while decoding: ") +
+                                           (err && err.localizedDescription
+                                                ? err.localizedDescription.UTF8String
+                                                : "unknown error"));
+                        }
+                        eof = true;
+                        queue_cv.notify_all();
+                        break;
+                    }
+
+                    struct SampleBufferGuard {
+                        CMSampleBufferRef ref = nullptr;
+                        ~SampleBufferGuard() {
+                            if (ref != nullptr) {
+                                CFRelease(ref);
+                            }
+                        }
+                    } sbuf_guard{sbuf};
+
                     CMTime sample_pts = CMSampleBufferGetOutputPresentationTimeStamp(sbuf);
                     if (!CMTIME_IS_VALID(sample_pts)) {
                         sample_pts = CMSampleBufferGetPresentationTimeStamp(sbuf);
                     }
-                    if (CMTIME_IS_VALID(sample_pts)) {
+                    if (CMTIME_IS_VALID(trim_pts) && CMTIME_IS_VALID(sample_pts)) {
                         double behind_sec = CMTimeGetSeconds(CMTimeSubtract(trim_pts, sample_pts));
                         if (behind_sec > 1e-4) {
-                            CFRelease(sbuf);
                             continue;
                         }
                         trim_pts = kCMTimeInvalid;
                     }
-                }
+                    const bool has_pts = CMTIME_IS_NUMERIC(sample_pts);
+                    const double pts_sec = has_pts ? CMTimeGetSeconds(sample_pts) : 0.0;
+                    if (has_pts && !empty_edit_ranges.empty()) {
+                        bool in_empty_edit = false;
+                        for (const auto& r : empty_edit_ranges) {
+                            if (pts_sec >= r.first - 1e-4 && pts_sec < r.second - 1e-4) {
+                                in_empty_edit = true;
+                                break;
+                            }
+                        }
+                        if (in_empty_edit) {
+                            continue;
+                        }
+                    }
 
-                CVImageBufferRef pb = CMSampleBufferGetImageBuffer(sbuf);
-                if (pb == nullptr) {
-                    CFRelease(sbuf);
-                    continue;
-                }
+                    CVImageBufferRef pb = CMSampleBufferGetImageBuffer(sbuf);
+                    if (pb == nullptr) {
+                        continue;
+                    }
 
-                CGRect clean_rect = CVImageBufferGetCleanRect(pb);
-                int32_t src_w =
-                    (clean_rect.size.width > 0.0)
-                        ? static_cast<int32_t>(std::lround(clean_rect.size.width))
-                        : static_cast<int32_t>(CVPixelBufferGetWidth(pb));
-                int32_t src_h =
-                    (clean_rect.size.height > 0.0)
-                        ? static_cast<int32_t>(std::lround(clean_rect.size.height))
-                        : static_cast<int32_t>(CVPixelBufferGetHeight(pb));
+                    CGRect clean_rect = CVImageBufferGetCleanRect(pb);
+                    int32_t src_w =
+                        (clean_rect.size.width > 0.0)
+                            ? static_cast<int32_t>(std::lround(clean_rect.size.width))
+                            : static_cast<int32_t>(CVPixelBufferGetWidth(pb));
+                    int32_t src_h =
+                        (clean_rect.size.height > 0.0)
+                            ? static_cast<int32_t>(std::lround(clean_rect.size.height))
+                            : static_cast<int32_t>(CVPixelBufferGetHeight(pb));
 
-                const bool swap_wh = (cfg.rotation == 90 || cfg.rotation == 270);
-                const int32_t oriented_w = swap_wh ? src_h : src_w;
-                const int32_t oriented_h = swap_wh ? src_w : src_h;
+                    const bool swap_wh = (cfg.rotation == 90 || cfg.rotation == 270);
+                    const int32_t oriented_w = swap_wh ? src_h : src_w;
+                    const int32_t oriented_h = swap_wh ? src_w : src_h;
 
-                int32_t out_w = 0;
-                int32_t out_h = 0;
-                cfg.resolve_dimensions(oriented_w, oriented_h, out_w, out_h);
-
-                PreprocessConfig frame_cfg = cfg;
-                frame_cfg.width = out_w;
-                frame_cfg.height = out_h;
-                size_t frame_bytes = frame_cfg.frame_bytes(out_w, out_h);
-
-                std::shared_ptr<BufferSlot> slot = pool.acquire(frame_bytes);
-                if (!slot) {
-                    CFRelease(sbuf);
-                    std::lock_guard<std::mutex> lock(queue_mutex);
-                    last_error = "Failed to acquire BufferSlot from DualGateBufferPool";
-                    eof = true;
-                    queue_cv.notify_all();
-                    break;
-                }
-
-                detail::patch_guessed_color_attachments(
-                    pb, explicit_ycbcr_matrix, explicit_color_primaries,
-                    explicit_transfer_function);
-
-                uint64_t ticket = processor.enqueue_frame(
-                    pb, frame_cfg, slot, /*dst_elem_offset=*/0, sbuf);
-                CFRelease(sbuf);
-
-                if (ticket == 0) {
-                    std::lock_guard<std::mutex> lock(queue_mutex);
-                    last_error = "MetalProcessor::enqueue_frame failed";
-                    eof = true;
-                    queue_cv.notify_all();
-                    break;
-                }
-
-                TensorDesc desc = TensorDesc::make_frame(
-                    out_h, out_w, frame_cfg.format, frame_cfg.dtype, frame_cfg.layout,
-                    Device::METAL);
-
-                {
-                    std::lock_guard<std::mutex> lock(queue_mutex);
-                    pending_tickets.push_back(ticket);
-                    if (stop_requested) {
+                    int32_t out_w = 0;
+                    int32_t out_h = 0;
+                    cfg.resolve_dimensions(oriented_w, oriented_h, out_w, out_h);
+                    if (out_w <= 0 || out_h <= 0 ||
+                        out_w > kMaxOutputDimension || out_h > kMaxOutputDimension) {
+                        fail_producer("Resolved output frame dimensions exceed supported bounds");
                         break;
                     }
-                    queue.push_back(PrefetchedFrame{std::move(slot), std::move(desc), ticket});
+
+                    PreprocessConfig frame_cfg = cfg;
+                    frame_cfg.width = out_w;
+                    frame_cfg.height = out_h;
+                    size_t frame_bytes = 0;
+                    if (!frame_cfg.try_frame_bytes(out_w, out_h, frame_bytes)) {
+                        fail_producer("Output frame byte size overflows size_t");
+                        break;
+                    }
+
+                    std::shared_ptr<BufferSlot> slot = pool.acquire(frame_bytes);
+                    if (!slot) {
+                        fail_producer("Failed to acquire BufferSlot from DualGateBufferPool");
+                        break;
+                    }
+
+                    detail::patch_guessed_color_attachments(
+                        pb, explicit_ycbcr_matrix, explicit_color_primaries,
+                        explicit_transfer_function);
+
+                    uint64_t ticket = processor.enqueue_frame(
+                        pb, frame_cfg, slot, /*dst_elem_offset=*/0, sbuf);
+
+                    if (ticket == 0) {
+                        fail_producer("MetalProcessor::enqueue_frame failed");
+                        break;
+                    }
+
+                    TensorDesc desc = TensorDesc::make_frame(
+                        out_h, out_w, frame_cfg.format, frame_cfg.dtype, frame_cfg.layout,
+                        Device::METAL);
+
+                    {
+                        std::lock_guard<std::mutex> lock(queue_mutex);
+                        pending_tickets.push_back(ticket);
+                        if (stop_requested) {
+                            break;
+                        }
+                        queue.push_back(PrefetchedFrame{
+                            std::move(slot), std::move(desc), ticket, pts_sec, has_pts});
+                    }
+                    queue_cv.notify_one();
                 }
-                queue_cv.notify_one();
             }
+        } catch (const std::exception& e) {
+            fail_producer(e.what());
+        } catch (...) {
+            fail_producer("Unknown exception in StreamDecoder producer thread");
         }
     }
 
@@ -2049,19 +2255,22 @@ struct StreamDecoder::Impl {
     bool open(const std::string& path,
               const PreprocessConfig& in_cfg,
               int32_t in_prefetch_depth) {
-        close();
-        last_error.clear();
+        require_valid_preprocess_config(in_cfg);
+
+        std::lock_guard<std::mutex> op_lk(op_mutex);
+        close_locked();
+        clear_last_error();
 
         init_videotoolbox_once();
         if (!MetalProcessor::shared().init()) {
-            last_error = "Failed to initialize MetalProcessor";
+            set_last_error("Failed to initialize MetalProcessor");
             return false;
         }
 
         @autoreleasepool {
             NSString* ns_path = [NSString stringWithUTF8String:path.c_str()];
             if (!ns_path || ![[NSFileManager defaultManager] fileExistsAtPath:ns_path]) {
-                last_error = "Video file not found: " + path;
+                set_last_error("Video file not found: " + path);
                 return false;
             }
 
@@ -2069,14 +2278,14 @@ struct StreamDecoder::Impl {
             NSDictionary* opts = @{AVURLAssetPreferPreciseDurationAndTimingKey : @YES};
             AVURLAsset* new_asset = [AVURLAsset URLAssetWithURL:url options:opts];
             if (!new_asset) {
-                last_error = "Failed to open AVURLAsset: " + path;
+                set_last_error("Failed to open AVURLAsset: " + path);
                 return false;
             }
 
             std::string track_err;
             AVAssetTrack* new_track = detail::load_first_video_track(new_asset, track_err);
             if (!new_track) {
-                last_error = track_err;
+                set_last_error(track_err);
                 return false;
             }
 
@@ -2084,58 +2293,132 @@ struct StreamDecoder::Impl {
             detail::TrackFormatAnalysis analysis =
                 detail::analyze_video_track(new_asset, new_track, 0);
 
-            asset = new_asset;
-            track = new_track;
-            info = analysis.info;
             const bool track_swapped = (analysis.info.rotation == 90 || analysis.info.rotation == 270);
             const int32_t raw_w = track_swapped ? analysis.info.height : analysis.info.width;
             const int32_t raw_h = track_swapped ? analysis.info.width : analysis.info.height;
             const int32_t eff_rot = in_cfg.effective_rotation(analysis.info.rotation);
             const bool eff_swapped = (eff_rot == 90 || eff_rot == 270);
-            info.width = eff_swapped ? raw_h : raw_w;
-            info.height = eff_swapped ? raw_w : raw_h;
+            const int32_t oriented_w = eff_swapped ? raw_h : raw_w;
+            const int32_t oriented_h = eff_swapped ? raw_w : raw_h;
+
+            int32_t est_out_w = 0;
+            int32_t est_out_h = 0;
+            in_cfg.resolve_dimensions(oriented_w, oriented_h, est_out_w, est_out_h);
+            if (est_out_w <= 0 || est_out_h <= 0 ||
+                est_out_w > kMaxOutputDimension || est_out_h > kMaxOutputDimension) {
+                set_last_error(
+                    "Requested output dimensions (" + std::to_string(est_out_w) + "x" +
+                    std::to_string(est_out_h) + ") exceed maximum supported dimension (" +
+                    std::to_string(kMaxOutputDimension) + ")");
+                return false;
+            }
+            size_t est_frame_bytes = 0;
+            if (!in_cfg.try_frame_bytes(est_out_w, est_out_h, est_frame_bytes)) {
+                set_last_error("Requested output frame byte size overflows size_t");
+                return false;
+            }
+            const size_t max_buf_bytes = DualGateBufferPool::shared().max_buffer_bytes();
+            if (max_buf_bytes > 0 && est_frame_bytes > max_buf_bytes) {
+                set_last_error(
+                    "Requested frame size (" + std::to_string(est_frame_bytes) +
+                    " bytes) exceeds MTLDevice.maxBufferLength (" +
+                    std::to_string(max_buf_bytes) + " bytes)");
+                return false;
+            }
+
+            asset = new_asset;
+            track = new_track;
+            {
+                std::lock_guard<std::mutex> mlk(meta_mutex);
+                info = analysis.info;
+                info.width = oriented_w;
+                info.height = oriented_h;
+                cfg = in_cfg;
+                cfg.rotation = eff_rot;
+            }
             preferred_pixel_format = analysis.preferred_pixel_format;
             explicit_ycbcr_matrix = analysis.explicit_ycbcr_matrix;
             explicit_color_primaries = analysis.explicit_color_primaries;
             explicit_transfer_function = analysis.explicit_transfer_function;
-            cfg = in_cfg;
-            cfg.rotation = eff_rot;
             prefetch_depth = std::max<int32_t>(1, in_prefetch_depth);
             current_frame_idx.store(0, std::memory_order_release);
 
             if (try_init_direct_vt(path, url, new_track, analysis)) {
-                info.frame_count = total_frames;
-                if (info.fps <= 0.0 && info.frame_count > 0 && info.duration_sec > 0.0) {
-                    info.fps = static_cast<double>(info.frame_count) / info.duration_sec;
+                {
+                    std::lock_guard<std::mutex> mlk(meta_mutex);
+                    info.frame_count = total_frames;
+                    if (info.fps <= 0.0 && info.frame_count > 0 && info.duration_sec > 0.0) {
+                        info.fps = static_cast<double>(info.frame_count) / info.duration_sec;
+                    }
                 }
                 use_direct_vt = true;
+                update_pos_msec_for_index(0);
                 start_direct_workers(0);
-                opened = true;
+                opened.store(true, std::memory_order_release);
                 return true;
             }
 
-            // Fallback path: compute exact edited frame count (honoring elst edit lists).
-            const int64_t edited_frames = count_edited_track_frames(new_track);
-            if (edited_frames > 0) {
+            // Fallback path: reuse visible timestamps from try_init_direct_vt if scanned,
+            // or build them once from AVSampleCursor (honoring elst edit lists & VFR timing).
+            std::vector<std::pair<double, double>> fallback_ts;
+            bool need_fallback_ts = false;
+            double hint_fps = 0.0;
+            {
+                std::lock_guard<std::mutex> mlk(meta_mutex);
+                need_fallback_ts = frame_timestamps.empty();
+                hint_fps = info.fps;
+            }
+            if (need_fallback_ts) {
+                fallback_ts = build_fallback_frame_timestamps(new_track, hint_fps);
+            }
+            size_t ts_count = 0;
+            {
+                std::lock_guard<std::mutex> mlk(meta_mutex);
+                if (frame_timestamps.empty() && !fallback_ts.empty()) {
+                    frame_timestamps = std::move(fallback_ts);
+                }
+                ts_count = frame_timestamps.size();
+            }
+            const int64_t edited_frames =
+                (ts_count > 0) ? static_cast<int64_t>(ts_count)
+                               : count_edited_track_frames(new_track);
+            if (edited_frames > 0 || ts_count > 0) {
+                std::lock_guard<std::mutex> mlk(meta_mutex);
                 info.frame_count = edited_frames;
-                if (info.fps <= 0.0 && info.duration_sec > 0.0) {
+                if (info.fps <= 0.0 && info.frame_count > 0 && info.duration_sec > 0.0) {
                     info.fps = static_cast<double>(info.frame_count) / info.duration_sec;
+                }
+            }
+
+            empty_edit_ranges.clear();
+            for (AVAssetTrackSegment* seg in new_track.segments) {
+                if (!seg.empty) continue;
+                CMTimeRange dst = seg.timeMapping.target;
+                if (!CMTIMERANGE_IS_INVALID(dst) &&
+                    CMTIME_IS_NUMERIC(dst.start) &&
+                    CMTIME_IS_NUMERIC(dst.duration) &&
+                    CMTimeCompare(dst.duration, kCMTimeZero) > 0) {
+                    const double e_start = CMTimeGetSeconds(dst.start);
+                    const double e_end = CMTimeGetSeconds(CMTimeAdd(dst.start, dst.duration));
+                    empty_edit_ranges.emplace_back(e_start, e_end);
                 }
             }
         }
 
         use_direct_vt = false;
+        update_pos_msec_for_index(0);
         if (!start_reader_and_producer(kCMTimeInvalid, kCMTimeInvalid, false)) {
-            close();
+            close_locked();
             return false;
         }
 
-        opened = true;
+        opened.store(true, std::memory_order_release);
         return true;
     }
 
     bool read_next(std::shared_ptr<BufferSlot>& out_slot, TensorDesc& out_desc) {
-        if (!opened) {
+        std::lock_guard<std::mutex> op_lk(op_mutex);
+        if (!opened.load(std::memory_order_acquire)) {
             return false;
         }
         if (use_direct_vt) {
@@ -2156,49 +2439,68 @@ struct StreamDecoder::Impl {
         }
         queue_cv.notify_one();
 
-        MetalProcessor::shared().wait_ticket(item.ticket);
+        std::string gpu_err;
+        const bool gpu_ok = MetalProcessor::shared().wait_ticket(item.ticket, &gpu_err);
         {
             std::lock_guard<std::mutex> lock(queue_mutex);
             auto it = std::find(pending_tickets.begin(), pending_tickets.end(), item.ticket);
             if (it != pending_tickets.end()) {
                 pending_tickets.erase(it);
             }
+            if (!gpu_ok) {
+                set_last_error(
+                    gpu_err.empty() ? "Metal command buffer execution failed" : gpu_err);
+                stop_requested = true;
+                eof = true;
+                queue.clear();
+            }
+        }
+        if (!gpu_ok) {
+            queue_cv.notify_all();
+            return false;
         }
 
         out_slot = std::move(item.slot);
         out_desc = std::move(item.desc);
-        current_frame_idx.fetch_add(1, std::memory_order_acq_rel);
+        const int64_t read_idx = current_frame_idx.fetch_add(1, std::memory_order_acq_rel);
+        if (item.has_pts) {
+            current_pos_msec_val.store(item.pts_sec * 1000.0, std::memory_order_release);
+        } else {
+            update_pos_msec_for_index(read_idx);
+        }
         return true;
     }
 
-    bool seek_frame(int64_t frame_idx) {
-        if (!opened || !asset || !track) {
-            last_error = "StreamDecoder is not opened";
+    bool seek_frame_locked(int64_t frame_idx) {
+        if (!opened.load(std::memory_order_acquire) || !asset || !track) {
+            set_last_error("StreamDecoder is not opened");
             return false;
         }
         if (frame_idx < 0) {
-            last_error = "seek_frame index cannot be negative";
+            set_last_error("seek_frame index cannot be negative");
             return false;
         }
-        if (info.frame_count > 0 && frame_idx >= info.frame_count) {
-            last_error = "seek_frame index out of range";
+        const VideoInfo info_snap = get_info_snapshot();
+        if (info_snap.frame_count > 0 && frame_idx >= info_snap.frame_count) {
+            set_last_error("seek_frame index out of range");
             return false;
         }
 
         if (use_direct_vt) {
             if (frame_idx >= total_frames) {
-                last_error = "seek_frame index out of range";
+                set_last_error("seek_frame index out of range");
                 return false;
             }
             stop_direct_workers();
-            last_error.clear();
+            clear_last_error();
             start_direct_workers(frame_idx);
             current_frame_idx.store(frame_idx, std::memory_order_release);
+            update_pos_msec_for_index(frame_idx);
             return true;
         }
 
         stop_producer_and_reader();
-        last_error.clear();
+        clear_last_error();
 
         if (frame_idx == 0) {
             if (!start_reader_and_producer(kCMTimeInvalid, kCMTimeInvalid, false)) {
@@ -2208,6 +2510,7 @@ struct StreamDecoder::Impl {
                 return false;
             }
             current_frame_idx.store(0, std::memory_order_release);
+            update_pos_msec_for_index(0);
             return true;
         }
 
@@ -2218,17 +2521,17 @@ struct StreamDecoder::Impl {
                     track, frame_idx, keyframe_track_time, target_track_time)) {
                 // Resolved exact edit-list-aware target & preceding keyframe track times.
             } else if ([track makeSampleCursorAtFirstSampleInDecodeOrder] != nil) {
-                last_error = "seek_frame index exceeds track sample count";
+                set_last_error("seek_frame index exceeds track sample count");
                 std::lock_guard<std::mutex> lock(queue_mutex);
                 eof = true;
                 queue_cv.notify_all();
                 return false;
-            } else if (info.fps > 0.0) {
-                double target_sec = static_cast<double>(frame_idx) / info.fps;
+            } else if (info_snap.fps > 0.0) {
+                double target_sec = static_cast<double>(frame_idx) / info_snap.fps;
                 target_track_time = CMTimeMakeWithSeconds(target_sec, 60000);
                 keyframe_track_time = target_track_time;
             } else {
-                last_error = "Unable to compute seek timestamp for track";
+                set_last_error("Unable to compute seek timestamp for track");
                 std::lock_guard<std::mutex> lock(queue_mutex);
                 eof = true;
                 queue_cv.notify_all();
@@ -2244,10 +2547,77 @@ struct StreamDecoder::Impl {
         }
 
         current_frame_idx.store(frame_idx, std::memory_order_release);
+        update_pos_msec_for_index(frame_idx);
         return true;
     }
 
-    void close() {
+    bool seek_frame(int64_t frame_idx) {
+        std::lock_guard<std::mutex> op_lk(op_mutex);
+        return seek_frame_locked(frame_idx);
+    }
+
+    bool seek_msec(double msec) {
+        std::lock_guard<std::mutex> op_lk(op_mutex);
+        if (!opened.load(std::memory_order_acquire) || !asset || !track) {
+            set_last_error("StreamDecoder is not opened");
+            return false;
+        }
+        if (!std::isfinite(msec) || msec < 0.0) {
+            set_last_error("seek_msec timestamp must be finite and non-negative");
+            return false;
+        }
+        int64_t target_idx = -1;
+        {
+            std::lock_guard<std::mutex> mlk(meta_mutex);
+            if (!frame_timestamps.empty()) {
+                target_idx = detail::find_frame_index_for_msec(frame_timestamps, msec);
+            } else if (info.fps > 0.0) {
+                target_idx = static_cast<int64_t>(std::llround((msec / 1000.0) * info.fps));
+            }
+        }
+        if (target_idx < 0) {
+            std::string err;
+            {
+                std::lock_guard<std::mutex> mlk(meta_mutex);
+                err = frame_timestamps.empty()
+                          ? "Unable to compute seek timestamp for track"
+                          : "seek_msec timestamp out of range";
+            }
+            set_last_error(err);
+            return false;
+        }
+        return seek_frame_locked(target_idx);
+    }
+
+    std::pair<double, double> get_frame_timestamp(int64_t raw_index) const {
+        if (!opened.load(std::memory_order_acquire)) {
+            throw std::runtime_error("StreamDecoder is not opened");
+        }
+        std::lock_guard<std::mutex> mlk(meta_mutex);
+        if (!opened.load(std::memory_order_acquire)) {
+            throw std::runtime_error("StreamDecoder is not opened");
+        }
+        const int64_t total = !frame_timestamps.empty()
+                                  ? static_cast<int64_t>(frame_timestamps.size())
+                                  : info.frame_count;
+        int64_t idx = raw_index;
+        if (idx < 0) {
+            idx += total;
+        }
+        if (idx < 0 || idx >= total) {
+            throw std::out_of_range(
+                "Frame index " + std::to_string(raw_index) +
+                " out of range for video with " + std::to_string(total) + " frames");
+        }
+        if (!frame_timestamps.empty()) {
+            return frame_timestamps[static_cast<size_t>(idx)];
+        }
+        const double fps = info.fps > 0.0 ? info.fps : 30.0;
+        return {static_cast<double>(idx) / fps, static_cast<double>(idx + 1) / fps};
+    }
+
+    void close_locked() {
+        opened.store(false, std::memory_order_release);
         if (use_direct_vt) {
             stop_direct_workers();
             if (prewarmed_session_0 != nullptr) {
@@ -2273,14 +2643,36 @@ struct StreamDecoder::Impl {
             use_direct_vt = false;
         } else {
             stop_producer_and_reader();
+            empty_edit_ranges.clear();
         }
         @autoreleasepool {
             track = nil;
             asset = nil;
         }
-        opened = false;
+        {
+            std::lock_guard<std::mutex> mlk(meta_mutex);
+            frame_timestamps.clear();
+            info = VideoInfo{};
+        }
         current_frame_idx.store(0, std::memory_order_release);
-        info = VideoInfo{};
+        current_pos_msec_val.store(0.0, std::memory_order_release);
+    }
+
+    void close() {
+        // Wake any concurrent reader blocked inside read_next() before acquiring op_mutex.
+        {
+            std::lock_guard<std::mutex> lk(state_mutex);
+            direct_stop = true;
+        }
+        state_cv.notify_all();
+        {
+            std::lock_guard<std::mutex> lk(queue_mutex);
+            stop_requested = true;
+        }
+        queue_cv.notify_all();
+
+        std::lock_guard<std::mutex> op_lk(op_mutex);
+        close_locked();
     }
 };
 
@@ -2298,12 +2690,12 @@ bool StreamDecoder::open(const std::string& path,
     return impl_->open(path, cfg, prefetch_depth);
 }
 
-const VideoInfo& StreamDecoder::info() const {
-    return impl_ ? impl_->info : empty_video_info();
+VideoInfo StreamDecoder::info() const {
+    return impl_ ? impl_->get_info_snapshot() : VideoInfo{};
 }
 
-const PreprocessConfig& StreamDecoder::config() const {
-    return impl_ ? impl_->cfg : empty_config();
+PreprocessConfig StreamDecoder::config() const {
+    return impl_ ? impl_->get_config_snapshot() : PreprocessConfig{};
 }
 
 bool StreamDecoder::read_next(std::shared_ptr<BufferSlot>& out_slot, TensorDesc& out_desc) {
@@ -2316,8 +2708,24 @@ bool StreamDecoder::seek_frame(int64_t frame_idx) {
     return impl_->seek_frame(frame_idx);
 }
 
+bool StreamDecoder::seek_msec(double msec) {
+    if (!impl_) return false;
+    return impl_->seek_msec(msec);
+}
+
 int64_t StreamDecoder::current_frame_index() const noexcept {
     return impl_ ? impl_->current_frame_idx.load(std::memory_order_acquire) : 0;
+}
+
+double StreamDecoder::current_pos_msec() const noexcept {
+    return impl_ ? impl_->current_pos_msec_val.load(std::memory_order_acquire) : 0.0;
+}
+
+std::pair<double, double> StreamDecoder::frame_timestamp(int64_t frame_idx) const {
+    if (!impl_) {
+        throw std::runtime_error("StreamDecoder is not opened");
+    }
+    return impl_->get_frame_timestamp(frame_idx);
 }
 
 void StreamDecoder::close() {
@@ -2327,11 +2735,11 @@ void StreamDecoder::close() {
 }
 
 bool StreamDecoder::is_opened() const noexcept {
-    return impl_ && impl_->opened;
+    return impl_ && impl_->opened.load(std::memory_order_acquire);
 }
 
-const std::string& StreamDecoder::last_error() const noexcept {
-    return impl_ ? impl_->last_error : empty_string();
+std::string StreamDecoder::last_error() const {
+    return impl_ ? impl_->get_last_error() : std::string{};
 }
 
 }  // namespace metalcv

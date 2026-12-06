@@ -5,10 +5,22 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace metalcv {
+
+inline constexpr int32_t kMaxOutputDimension = 32768;
+
+inline bool checked_mul_size(size_t a, size_t b, size_t& out) noexcept {
+    return !__builtin_mul_overflow(a, b, &out);
+}
+
+inline bool checked_mul_i64(int64_t a, int64_t b, int64_t& out) noexcept {
+    return !__builtin_mul_overflow(a, b, &out);
+}
 
 enum class PixelFormat : uint8_t {
     RGB = 0,
@@ -95,11 +107,17 @@ constexpr const char* layout_name(Layout layout) noexcept {
     return "HWC";
 }
 
+// Normalization parameters are always defined in RGB channel order (R, G, B).
+// BGR swizzle occurs after normalization in the Metal shader.
 struct NormalizeParams {
     std::array<float, 3> mean{0.0f, 0.0f, 0.0f};
     std::array<float, 3> std{1.0f, 1.0f, 1.0f};
     bool enabled = false;
 };
+
+inline constexpr bool is_valid_rotation_setting(int32_t rot) noexcept {
+    return rot == -1 || rot == 0 || rot == 90 || rot == 180 || rot == 270;
+}
 
 constexpr int32_t normalize_rotation_deg(int32_t deg) noexcept {
     int32_t m = ((deg % 360) + 360) % 360;
@@ -133,33 +151,113 @@ struct PreprocessConfig {
     void resolve_dimensions(int32_t src_w, int32_t src_h, int32_t& out_w, int32_t& out_h) const noexcept {
         if (src_w <= 0) src_w = 1;
         if (src_h <= 0) src_h = 1;
+        constexpr double kMaxI32 = static_cast<double>(std::numeric_limits<int32_t>::max());
         if (width <= 0 && height <= 0) {
             out_w = src_w;
             out_h = src_h;
         } else if (width > 0 && height <= 0) {
             out_w = width;
-            out_h = std::max<int32_t>(
-                1, static_cast<int32_t>(std::lround(static_cast<double>(src_h) * width / src_w)));
+            const double scaled = std::llround(static_cast<double>(src_h) * width / src_w);
+            out_h = static_cast<int32_t>(std::clamp(scaled, 1.0, kMaxI32));
         } else if (width <= 0 && height > 0) {
             out_h = height;
-            out_w = std::max<int32_t>(
-                1, static_cast<int32_t>(std::lround(static_cast<double>(src_w) * height / src_h)));
+            const double scaled = std::llround(static_cast<double>(src_w) * height / src_h);
+            out_w = static_cast<int32_t>(std::clamp(scaled, 1.0, kMaxI32));
         } else {
             out_w = width;
             out_h = height;
         }
     }
 
+    bool try_frame_elements(int32_t out_w, int32_t out_h, size_t& out) const noexcept {
+        if (out_w <= 0 || out_h <= 0) {
+            out = 0;
+            return false;
+        }
+        size_t hw = 0;
+        if (!checked_mul_size(static_cast<size_t>(out_w), static_cast<size_t>(out_h), hw)) {
+            return false;
+        }
+        return checked_mul_size(hw, static_cast<size_t>(channel_count(format)), out);
+    }
+
+    bool try_frame_bytes(int32_t out_w, int32_t out_h, size_t& out) const noexcept {
+        size_t elems = 0;
+        if (!try_frame_elements(out_w, out_h, elems)) {
+            return false;
+        }
+        return checked_mul_size(elems, dtype_size(dtype), out);
+    }
+
+    bool try_batch_bytes(size_t batch_size, int32_t out_w, int32_t out_h, size_t& out) const noexcept {
+        if (batch_size == 0) {
+            out = 0;
+            return true;
+        }
+        size_t fb = 0;
+        if (!try_frame_bytes(out_w, out_h, fb)) {
+            return false;
+        }
+        return checked_mul_size(batch_size, fb, out);
+    }
+
     size_t frame_elements(int32_t out_w, int32_t out_h) const noexcept {
-        return static_cast<size_t>(std::max<int32_t>(0, out_w)) *
-               static_cast<size_t>(std::max<int32_t>(0, out_h)) *
-               static_cast<size_t>(channel_count(format));
+        size_t out = 0;
+        if (!try_frame_elements(out_w, out_h, out)) {
+            return 0;
+        }
+        return out;
     }
 
     size_t frame_bytes(int32_t out_w, int32_t out_h) const noexcept {
-        return frame_elements(out_w, out_h) * dtype_size(dtype);
+        size_t out = 0;
+        if (!try_frame_bytes(out_w, out_h, out)) {
+            return 0;
+        }
+        return out;
     }
 };
+
+inline bool validate_preprocess_config(const PreprocessConfig& cfg,
+                                       std::string* out_error = nullptr) noexcept {
+    auto fail = [&](const char* msg) noexcept -> bool {
+        if (out_error != nullptr) {
+            *out_error = msg;
+        }
+        return false;
+    };
+
+    if (cfg.width < 0 || cfg.height < 0) {
+        return fail("PreprocessConfig width and height must be non-negative");
+    }
+    if (cfg.width > kMaxOutputDimension || cfg.height > kMaxOutputDimension) {
+        return fail("PreprocessConfig width/height exceeds maximum supported dimension (32768)");
+    }
+    if (!is_valid_rotation_setting(cfg.rotation)) {
+        return fail("PreprocessConfig rotation must be -1 (auto) or one of {0, 90, 180, 270}");
+    }
+    for (float m : cfg.normalize.mean) {
+        if (!std::isfinite(m)) {
+            return fail("NormalizeParams mean elements must be finite");
+        }
+    }
+    for (float s : cfg.normalize.std) {
+        if (!std::isfinite(s) || !(s > 0.0f)) {
+            return fail("NormalizeParams std elements must be finite and strictly positive");
+        }
+    }
+    if (cfg.normalize.enabled && cfg.dtype == DType::UINT8) {
+        return fail("Normalization is not supported with DType::UINT8; use FLOAT16 or FLOAT32");
+    }
+    return true;
+}
+
+inline void require_valid_preprocess_config(const PreprocessConfig& cfg) {
+    std::string err;
+    if (!validate_preprocess_config(cfg, &err)) {
+        throw std::invalid_argument(err);
+    }
+}
 
 struct VideoInfo {
     int32_t width = 0;
@@ -168,6 +266,8 @@ struct VideoInfo {
     int64_t frame_count = 0;
     double duration_sec = 0.0;
     std::string codec;
+    bool is_10bit = false;
+    bool is_hdr = false;
     bool is_hdr_10bit = false;
     bool has_hardware_decode = false;
     // Clockwise display rotation in degrees from AVAssetTrack.preferredTransform (0, 90, 180, 270).
@@ -187,6 +287,7 @@ struct PoolStats {
     uint64_t reclaimed_count = 0;
     uint64_t allocated_count = 0;
     size_t total_bytes = 0;
+    size_t idle_bytes = 0;
 };
 
 struct TensorDesc {
@@ -219,6 +320,16 @@ struct TensorDesc {
         const int64_t h = std::max<int32_t>(0, height);
         const int64_t w = std::max<int32_t>(0, width);
         const int64_t c = static_cast<int64_t>(channel_count(fmt));
+        int64_t wc = 0;
+        int64_t hw = 0;
+        int64_t hwc = 0;
+        size_t nbytes = 0;
+        if (!checked_mul_i64(w, c, wc) ||
+            !checked_mul_i64(h, w, hw) ||
+            !checked_mul_i64(hw, c, hwc) ||
+            !checked_mul_size(static_cast<size_t>(hwc), dtype_size(dt), nbytes)) {
+            throw std::overflow_error("TensorDesc::make_frame size overflow");
+        }
         desc.dtype = dt;
         desc.format = fmt;
         desc.layout = lay;
@@ -226,12 +337,12 @@ struct TensorDesc {
         desc.byte_offset = 0;
         if (lay == Layout::HWC) {
             desc.shape = {h, w, c};
-            desc.strides = {w * c, c, 1};
+            desc.strides = {wc, c, 1};
         } else {
             desc.shape = {c, h, w};
-            desc.strides = {h * w, w, 1};
+            desc.strides = {hw, w, 1};
         }
-        desc.nbytes = static_cast<size_t>(h * w * c) * dtype_size(dt);
+        desc.nbytes = nbytes;
         return desc;
     }
 
@@ -247,6 +358,18 @@ struct TensorDesc {
         const int64_t h = std::max<int32_t>(0, height);
         const int64_t w = std::max<int32_t>(0, width);
         const int64_t c = static_cast<int64_t>(channel_count(fmt));
+        int64_t wc = 0;
+        int64_t hw = 0;
+        int64_t hwc = 0;
+        int64_t bhwc = 0;
+        size_t nbytes = 0;
+        if (!checked_mul_i64(w, c, wc) ||
+            !checked_mul_i64(h, w, hw) ||
+            !checked_mul_i64(hw, c, hwc) ||
+            !checked_mul_i64(b, hwc, bhwc) ||
+            !checked_mul_size(static_cast<size_t>(bhwc), dtype_size(dt), nbytes)) {
+            throw std::overflow_error("TensorDesc::make_batch size overflow");
+        }
         desc.dtype = dt;
         desc.format = fmt;
         desc.layout = lay;
@@ -254,12 +377,12 @@ struct TensorDesc {
         desc.byte_offset = 0;
         if (lay == Layout::HWC) {
             desc.shape = {b, h, w, c};
-            desc.strides = {h * w * c, w * c, c, 1};
+            desc.strides = {hwc, wc, c, 1};
         } else {
             desc.shape = {b, c, h, w};
-            desc.strides = {c * h * w, h * w, w, 1};
+            desc.strides = {hwc, hw, w, 1};
         }
-        desc.nbytes = static_cast<size_t>(b * h * w * c) * dtype_size(dt);
+        desc.nbytes = nbytes;
         return desc;
     }
 };

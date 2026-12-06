@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import numbers
+import operator
 import os
 from collections.abc import Iterable, Iterator, Sequence
 from typing import Any
@@ -22,7 +24,11 @@ from ._metalcv import (
     ResizeMode,
     StreamDecoder,
     VideoInfo,
+    pool_max_buffer_bytes,
+    pool_set_soft_max_idle_bytes,
     pool_set_soft_max_slots,
+    pool_soft_max_idle_bytes,
+    pool_soft_max_slots,
     pool_stats,
     pool_trim,
     probe_codecs as _probe_codecs_raw,
@@ -69,6 +75,34 @@ _IMAGENET_MEAN = (0.485, 0.456, 0.406)
 _IMAGENET_STD = (0.229, 0.224, 0.225)
 _CLIP_MEAN = (0.48145466, 0.4578275, 0.40821073)
 _CLIP_STD = (0.26862954, 0.26130258, 0.27577711)
+_MAX_OUTPUT_DIMENSION = 32768
+
+
+def _coerce_index(value: Any) -> int:
+    if isinstance(value, bool):
+        raise TypeError("Frame index must be an integer, not bool")
+    if type(value) is int:
+        return value
+    return operator.index(value)
+
+
+def _coerce_indices(indices: Iterable[Any]) -> list[int]:
+    if isinstance(indices, (str, bytes, bytearray)):
+        raise TypeError(
+            f"Frame indices must be an iterable of integers, not {type(indices).__name__}"
+        )
+    if type(indices) is list and all(type(i) is int for i in indices):
+        return indices
+    return [_coerce_index(i) for i in indices]
+
+
+def _coerce_dimension(value: Any, name: str) -> int:
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be an integer, not bool")
+    dim = operator.index(value)
+    if dim < 0 or dim > _MAX_OUTPUT_DIMENSION:
+        raise ValueError(f"{name} must be in [0, {_MAX_OUTPUT_DIMENSION}], got {dim}")
+    return dim
 
 
 def _coerce_format(value: str | PixelFormat) -> PixelFormat:
@@ -164,12 +198,16 @@ def _coerce_resize_mode(value: str | ResizeMode) -> ResizeMode:
     return mapping[key]
 
 
-def _validate_triple(values: Sequence[float], name: str, nonzero: bool = False) -> list[float]:
+def _validate_triple(
+    values: Sequence[float], name: str, *, positive: bool = False
+) -> list[float]:
     seq = [float(v) for v in values]
     if len(seq) != 3:
         raise ValueError(f"{name} must contain exactly 3 floats, got {len(seq)}")
-    if nonzero and any(v == 0.0 for v in seq):
-        raise ValueError(f"{name} elements must be non-zero, got {seq}")
+    if not all(math.isfinite(v) for v in seq):
+        raise ValueError(f"{name} elements must be finite, got {seq}")
+    if positive and any(v <= 0.0 for v in seq):
+        raise ValueError(f"{name} elements must be strictly positive, got {seq}")
     return seq
 
 
@@ -180,8 +218,8 @@ def _coerce_normalize(
 ) -> NormalizeParams:
     params = NormalizeParams()
     if isinstance(normalize, NormalizeParams):
-        params.mean = list(normalize.mean)
-        params.std = list(normalize.std)
+        params.mean = _validate_triple(normalize.mean, "mean")
+        params.std = _validate_triple(normalize.std, "std", positive=True)
         params.enabled = bool(normalize.enabled)
     elif normalize is True or (isinstance(normalize, str) and normalize.strip().lower() == "imagenet"):
         params.mean = list(_IMAGENET_MEAN)
@@ -193,11 +231,11 @@ def _coerce_normalize(
         params.enabled = True
     elif isinstance(normalize, dict):
         params.mean = _validate_triple(normalize.get("mean", (0.0, 0.0, 0.0)), "mean")
-        params.std = _validate_triple(normalize.get("std", (1.0, 1.0, 1.0)), "std", nonzero=True)
+        params.std = _validate_triple(normalize.get("std", (1.0, 1.0, 1.0)), "std", positive=True)
         params.enabled = bool(normalize.get("enabled", True))
     elif isinstance(normalize, (tuple, list)) and len(normalize) == 2:
         params.mean = _validate_triple(normalize[0], "mean")
-        params.std = _validate_triple(normalize[1], "std", nonzero=True)
+        params.std = _validate_triple(normalize[1], "std", positive=True)
         params.enabled = True
     elif normalize not in (None, False):
         raise ValueError(
@@ -207,7 +245,7 @@ def _coerce_normalize(
 
     if mean is not None or std is not None:
         params.mean = _validate_triple(mean if mean is not None else params.mean, "mean")
-        params.std = _validate_triple(std if std is not None else params.std, "std", nonzero=True)
+        params.std = _validate_triple(std if std is not None else params.std, "std", positive=True)
         params.enabled = True
 
     return params
@@ -254,16 +292,21 @@ def build_config(
     if resize is not None:
         if len(resize) != 2:
             raise ValueError(f"resize must be a (width, height) 2-tuple, got {resize!r}")
-        cfg.width = max(0, int(resize[0]))
-        cfg.height = max(0, int(resize[1]))
+        cfg.width = _coerce_dimension(resize[0], "width")
+        cfg.height = _coerce_dimension(resize[1], "height")
     if width is not None:
-        cfg.width = max(0, int(width))
+        cfg.width = _coerce_dimension(width, "width")
     if height is not None:
-        cfg.height = max(0, int(height))
+        cfg.height = _coerce_dimension(height, "height")
     if format is not None:
         cfg.format = _coerce_format(format)
     if dtype is not None:
-        cfg.dtype = _coerce_dtype(dtype)
+        new_dtype = _coerce_dtype(dtype)
+        if cfg.normalize.enabled and new_dtype == DType.UINT8:
+            raise ValueError(
+                "Normalization requires a floating-point dtype ('float16' or 'float32'), got 'uint8'"
+            )
+        cfg.dtype = new_dtype
     if layout is not None:
         cfg.layout = _coerce_layout(layout)
     if color_space is not None:
@@ -271,11 +314,22 @@ def build_config(
     if resize_mode is not None:
         cfg.resize_mode = _coerce_resize_mode(resize_mode)
     if normalize is not None or mean is not None or std is not None:
-        cfg.normalize = _coerce_normalize(normalize, mean=mean, std=std)
+        norm = _coerce_normalize(normalize, mean=mean, std=std)
+        if norm.enabled and cfg.dtype == DType.UINT8:
+            raise ValueError(
+                "Normalization requires a floating-point dtype ('float16' or 'float32'), got 'uint8'"
+            )
+        cfg.normalize = norm
+    if cfg.normalize.enabled and cfg.dtype == DType.UINT8:
+        raise ValueError(
+            "Normalization requires a floating-point dtype ('float16' or 'float32'), got 'uint8'"
+        )
     if auto_rotate is not None:
         cfg.auto_rotate = bool(auto_rotate)
     if rotation is not None:
-        rot = int(rotation)
+        if isinstance(rotation, bool):
+            raise TypeError("rotation must be an integer, not bool")
+        rot = operator.index(rotation)
         if rot not in (-1, 0, 90, 180, 270, -90, -180, -270):
             raise ValueError(f"rotation must be a multiple of 90 (or -1 for auto), got {rotation!r}")
         cfg.rotation = rot if rot == -1 else (rot % 360)
@@ -419,10 +473,28 @@ class _TensorView:
 
     asnumpy = numpy
 
-    def torch(self, device: str = "mps") -> Any:
+    def torch(self, device: str | Device = "mps") -> Any:
         """Export a zero-copy PyTorch tensor (MPS GPU by default, or CPU)."""
+        if isinstance(device, Device):
+            dev = device
+        else:
+            if isinstance(device, str):
+                key = device.strip().lower()
+            elif type(device).__name__ == "device":
+                key = str(device).strip().lower()
+            else:
+                raise ValueError(
+                    f"Unsupported torch device {device!r}; expected 'mps' or 'cpu'"
+                )
+            if key in ("cpu", "cpu:0"):
+                dev = Device.CPU
+            elif key in ("mps", "mps:0", "metal", "metal:0", "gpu"):
+                dev = Device.METAL
+            else:
+                raise ValueError(
+                    f"Unsupported torch device {device!r}; expected 'mps' or 'cpu'"
+                )
         fn = _get_exporter("mps", is_batch=False)
-        dev = Device.CPU if device.strip().lower() == "cpu" else Device.METAL
         t = self._tensor
         if t.device != dev:
             t = t.with_device(dev)
@@ -472,52 +544,6 @@ class Frame(_TensorView):
     __slots__ = ()
 
 
-class _SlicedFrameView:
-    """Zero-copy NumPy-backed fallback slice when MetalTensor.slice_first_dim is unavailable."""
-
-    __slots__ = ("_arr",)
-
-    def __init__(self, arr: Any) -> None:
-        self._arr = arr
-
-    @property
-    def shape(self) -> tuple[int, ...]:
-        return tuple(self._arr.shape)
-
-    @property
-    def dtype(self) -> Any:
-        return self._arr.dtype
-
-    @property
-    def ndim(self) -> int:
-        return int(self._arr.ndim)
-
-    @property
-    def nbytes(self) -> int:
-        return int(self._arr.nbytes)
-
-    def numpy(self) -> Any:
-        return self._arr
-
-    asnumpy = numpy
-
-    def __array__(self, dtype: Any = None, copy: bool | None = None) -> Any:
-        if dtype is not None:
-            return self._arr.astype(dtype, copy=True if copy is None else bool(copy))
-        if copy:
-            return self._arr.copy()
-        return self._arr
-
-    def __buffer__(self, flags: int) -> memoryview:
-        return memoryview(self._arr)
-
-    def __dlpack__(self, *args: Any, **kwargs: Any) -> Any:
-        return self._arr.__dlpack__(*args, **kwargs)
-
-    def __dlpack_device__(self) -> tuple[int, int]:
-        return self._arr.__dlpack_device__()
-
-
 class Batch(_TensorView):
     """Contiguous batch of decoded & preprocessed frames backed by a single UMA MTLBuffer."""
 
@@ -527,11 +553,13 @@ class Batch(_TensorView):
         return self.shape[0] if self.shape else 0
 
     def __getitem__(self, idx: Any) -> Any:
+        if isinstance(idx, bool):
+            raise TypeError("Batch index must be an integer or slice, not bool")
         if isinstance(idx, numbers.Integral):
-            if hasattr(self._tensor, "slice_first_dim"):
-                return Frame(self._tensor.slice_first_dim(int(idx)))
-            return _SlicedFrameView(self.numpy()[int(idx)])
-        return _SlicedFrameView(self.numpy()[idx])
+            return Frame(self._tensor.slice_first_dim(_coerce_index(idx)))
+        if isinstance(idx, slice):
+            return Batch(self._tensor.slice_first_dim_range(idx))
+        raise TypeError(f"Batch indices must be integers or slices, not {type(idx).__name__}")
 
 
 _EXPORT_FN_CACHE: dict[str, Any] = {}
@@ -667,6 +695,10 @@ class VideoCapture:
         return int(self._decoder.current_frame_index())
 
     @property
+    def current_pos_msec(self) -> float:
+        return float(self._decoder.current_pos_msec())
+
+    @property
     def last_error(self) -> str:
         return str(self._decoder.last_error())
 
@@ -677,7 +709,21 @@ class VideoCapture:
         return True, self._exporter(tensor)
 
     def seek(self, frame_idx: int) -> bool:
-        return bool(self._decoder.seek_frame(int(frame_idx)))
+        return bool(self._decoder.seek_frame(_coerce_index(frame_idx)))
+
+    def seek_msec(self, msec: float) -> bool:
+        return bool(self._decoder.seek_msec(float(msec)))
+
+    def get_frame_timestamp(self, idx: int | Iterable[int]) -> Any:
+        if isinstance(idx, bool):
+            raise TypeError("Frame index must be an integer or iterable of integers, not bool")
+        if isinstance(idx, numbers.Integral):
+            s, e = self._decoder.frame_timestamp(_coerce_index(idx))
+            return (float(s), float(e))
+        return [
+            (float(s), float(e))
+            for s, e in (self._decoder.frame_timestamp(i) for i in _coerce_indices(idx))
+        ]
 
     def get(self, prop_id: int) -> float:
         if not self.isOpened():
@@ -685,8 +731,7 @@ class VideoCapture:
         if prop_id == CAP_PROP_POS_FRAMES:
             return float(self.current_frame_index)
         if prop_id == CAP_PROP_POS_MSEC:
-            fps = self.fps
-            return (1000.0 * self.current_frame_index / fps) if fps > 0 else 0.0
+            return float(self._decoder.current_pos_msec())
         if prop_id == CAP_PROP_FRAME_WIDTH:
             return float(self.width)
         if prop_id == CAP_PROP_FRAME_HEIGHT:
@@ -707,10 +752,7 @@ class VideoCapture:
         if prop_id == CAP_PROP_POS_FRAMES:
             return self.seek(int(round(value)))
         if prop_id == CAP_PROP_POS_MSEC:
-            fps = self.fps
-            if fps <= 0:
-                return False
-            return self.seek(int(round((value / 1000.0) * fps)))
+            return self.seek_msec(float(value))
         return False
 
     def release(self) -> None:
@@ -864,7 +906,7 @@ class VideoReader:
         device: str | Device | None = None,
         config: PreprocessConfig | None = None,
     ) -> Any:
-        idx_list = indices if (type(indices) is list and all(type(i) is int for i in indices)) else [int(i) for i in indices]
+        idx_list = _coerce_indices(indices)
         if (
             resize is None
             and width is None
@@ -907,8 +949,12 @@ class VideoReader:
         return _get_exporter(dev_mode, is_batch=True)(tensor)
 
     def __getitem__(self, key: int | slice | Iterable[int]) -> Any:
+        if isinstance(key, bool):
+            raise TypeError(
+                "VideoReader index must be an integer, slice, or iterable of integers, not bool"
+            )
         if isinstance(key, numbers.Integral):
-            idx = int(key)
+            idx = _coerce_index(key)
             n = len(self)
             if idx < 0:
                 idx += n
@@ -926,27 +972,21 @@ class VideoReader:
         return self.fps
 
     def get_frame_timestamp(self, idx: int | Iterable[int]) -> Any:
-        fps = self.fps if self.fps > 0 else 30.0
-        n = len(self)
-
-        def _ts(i: int) -> tuple[float, float]:
-            if i < 0:
-                i += n
-            if i < 0 or i >= n:
-                raise IndexError(f"Frame index {i} out of range [0, {n})")
-            return (i / fps, (i + 1) / fps)
-
+        if isinstance(idx, bool):
+            raise TypeError("Frame index must be an integer or iterable of integers, not bool")
         if isinstance(idx, numbers.Integral):
-            return _ts(int(idx))
-        return [_ts(int(i)) for i in idx]
+            s, e = self._decoder.frame_timestamp(_coerce_index(idx))
+            return (float(s), float(e))
+        idx_list = _coerce_indices(idx)
+        return [(float(s), float(e)) for s, e in self._decoder.frame_timestamps(idx_list)]
 
     def seek(self, pos: int) -> None:
-        self._cursor = max(0, min(int(pos), len(self)))
+        self._cursor = max(0, min(_coerce_index(pos), len(self)))
 
     seek_accurate = seek
 
     def skip_frames(self, num: int = 1) -> None:
-        self._cursor = max(0, min(self._cursor + int(num), len(self)))
+        self._cursor = max(0, min(self._cursor + _coerce_index(num), len(self)))
 
     def next(self) -> Any:
         if self._cursor >= len(self):
@@ -1005,7 +1045,11 @@ __all__ = [
     "VideoInfo",
     "VideoReader",
     "build_config",
+    "pool_max_buffer_bytes",
+    "pool_set_soft_max_idle_bytes",
     "pool_set_soft_max_slots",
+    "pool_soft_max_idle_bytes",
+    "pool_soft_max_slots",
     "pool_stats",
     "pool_trim",
     "probe_codecs",

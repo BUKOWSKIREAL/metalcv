@@ -41,13 +41,20 @@ public:
             return cv::Mat();
         }
         const size_t elem_size = static_cast<size_t>(CV_ELEM_SIZE(cv_type));
-        const size_t min_step = static_cast<size_t>(cols) * elem_size;
+        size_t min_step = 0;
+        if (!checked_mul_size(static_cast<size_t>(cols), elem_size, min_step)) {
+            throw std::overflow_error("metalcv::MetalMatAllocator::wrap: min_step overflow");
+        }
         const size_t actual_step = (step_bytes == 0) ? min_step : step_bytes;
         if (actual_step < min_step) {
             throw std::invalid_argument("metalcv::MetalMatAllocator::wrap: step_bytes < cols * elem_size");
         }
-        const size_t total_bytes = static_cast<size_t>(rows) * actual_step;
-        if (byte_offset + total_bytes > slot->capacity_bytes()) {
+        size_t total_bytes = 0;
+        if (!checked_mul_size(static_cast<size_t>(rows), actual_step, total_bytes)) {
+            throw std::overflow_error("metalcv::MetalMatAllocator::wrap: total_bytes overflow");
+        }
+        if (byte_offset > slot->capacity_bytes() ||
+            total_bytes > slot->capacity_bytes() - byte_offset) {
             throw std::out_of_range("metalcv::MetalMatAllocator::wrap: view exceeds BufferSlot capacity");
         }
 

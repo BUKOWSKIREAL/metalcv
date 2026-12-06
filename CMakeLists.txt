@@ -1,9 +1,41 @@
 cmake_minimum_required(VERSION 3.20)
 
+if(APPLE)
+    if(NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET OR CMAKE_OSX_DEPLOYMENT_TARGET STREQUAL "")
+        if(DEFINED ENV{MACOSX_DEPLOYMENT_TARGET} AND NOT "$ENV{MACOSX_DEPLOYMENT_TARGET}" STREQUAL "")
+            set(CMAKE_OSX_DEPLOYMENT_TARGET "$ENV{MACOSX_DEPLOYMENT_TARGET}"
+                CACHE STRING "Minimum macOS deployment target" FORCE)
+        else()
+            set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0"
+                CACHE STRING "Minimum macOS deployment target" FORCE)
+        endif()
+    endif()
+endif()
+
 project(metalcv VERSION 0.1.1 LANGUAGES CXX OBJCXX)
 
 if(NOT APPLE)
     message(FATAL_ERROR "metalcv requires macOS on Apple Silicon (Metal + VideoToolbox).")
+endif()
+
+if(CMAKE_OSX_DEPLOYMENT_TARGET VERSION_LESS "14.0")
+    message(FATAL_ERROR
+        "metalcv requires macOS 14.0+ (got CMAKE_OSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}).")
+endif()
+
+if(CMAKE_OSX_ARCHITECTURES)
+    foreach(_arch IN LISTS CMAKE_OSX_ARCHITECTURES)
+        if(NOT _arch STREQUAL "arm64")
+            message(FATAL_ERROR
+                "metalcv requires Apple Silicon (arm64); unsupported CMAKE_OSX_ARCHITECTURES entry '${_arch}'.")
+        endif()
+    endforeach()
+else()
+    string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _metalcv_proc)
+    if(NOT (_metalcv_proc STREQUAL "arm64" OR _metalcv_proc STREQUAL "aarch64"))
+        message(FATAL_ERROR
+            "metalcv requires Apple Silicon (arm64); detected processor '${CMAKE_SYSTEM_PROCESSOR}'.")
+    endif()
 endif()
 
 set(CMAKE_CXX_STANDARD 17)
@@ -62,7 +94,7 @@ file(WRITE "${OUTPUT}"
 
 add_custom_command(
     OUTPUT "${METAL_AIR}"
-    COMMAND "${XCRUN_EXECUTABLE}" -sdk macosx metal -O2 -c "${METAL_SHADER_SRC}" -o "${METAL_AIR}"
+    COMMAND "${XCRUN_EXECUTABLE}" -sdk macosx metal "-mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}" -O2 -c "${METAL_SHADER_SRC}" -o "${METAL_AIR}"
     DEPENDS "${METAL_SHADER_SRC}"
     COMMENT "Compiling Metal shader fused_preprocess.metal -> fused_preprocess.air"
     VERBATIM
@@ -134,6 +166,8 @@ target_link_libraries(metalcv_core
 )
 
 set_target_properties(metalcv_core PROPERTIES
+    EXPORT_NAME metalcv
+    OUTPUT_NAME metalcv
     CXX_STANDARD 17
     CXX_STANDARD_REQUIRED ON
     OBJCXX_STANDARD 17

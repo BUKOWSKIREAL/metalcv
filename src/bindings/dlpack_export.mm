@@ -402,6 +402,88 @@ public:
         return MetalTensor(slot_, std::move(new_desc));
     }
 
+    // Return a view slicing [start:stop:step] along dimension 0 (0-copy when step == 1 or len <= 1).
+    MetalTensor slice_first_dim_range(nb::slice slice) const {
+        if (desc_.shape.size() < 2) {
+            throw std::out_of_range("Cannot slice_first_dim_range on tensor with ndim < 2");
+        }
+        Py_ssize_t start = 0;
+        Py_ssize_t stop = 0;
+        Py_ssize_t step = 0;
+        if (PySlice_Unpack(slice.ptr(), &start, &stop, &step) < 0) {
+            throw nb::python_error();
+        }
+        const Py_ssize_t slicelength = PySlice_AdjustIndices(
+            static_cast<Py_ssize_t>(desc_.shape[0]), &start, &stop, step);
+
+        const size_t dt_sz = dtype_size(desc_.dtype);
+        int64_t frame_elems = 1;
+        for (size_t i = 1; i < desc_.shape.size(); ++i) {
+            if (!checked_mul_i64(frame_elems, desc_.shape[i], frame_elems)) {
+                throw std::overflow_error("slice_first_dim_range element count overflow");
+            }
+        }
+        int64_t total_elems = 0;
+        size_t total_bytes = 0;
+        if (!checked_mul_i64(static_cast<int64_t>(slicelength), frame_elems, total_elems) ||
+            !checked_mul_size(static_cast<size_t>(total_elems), dt_sz, total_bytes)) {
+            throw std::overflow_error("slice_first_dim_range byte size overflow");
+        }
+
+        if (slicelength == 0) {
+            TensorDesc new_desc = desc_;
+            new_desc.shape[0] = 0;
+            new_desc.nbytes = 0;
+            return MetalTensor(slot_, std::move(new_desc));
+        }
+
+        if (step == 1 || slicelength == 1) {
+            TensorDesc new_desc = desc_;
+            const int64_t elem_offset = static_cast<int64_t>(start) * desc_.strides[0];
+            new_desc.shape[0] = static_cast<int64_t>(slicelength);
+            new_desc.byte_offset =
+                desc_.byte_offset + static_cast<uint64_t>(elem_offset) * dt_sz;
+            new_desc.nbytes = total_bytes;
+            return MetalTensor(slot_, std::move(new_desc));
+        }
+
+        if (!slot_ || !slot_->cpu_data()) {
+            throw std::runtime_error("MetalTensor holds no backing CPU pointer for strided slice");
+        }
+        size_t frame_bytes = 0;
+        if (!checked_mul_size(static_cast<size_t>(frame_elems), dt_sz, frame_bytes)) {
+            throw std::overflow_error("slice_first_dim_range frame byte size overflow");
+        }
+
+        std::shared_ptr<BufferSlot> dst_slot;
+        {
+            nb::gil_scoped_release release;
+            dst_slot = DualGateBufferPool::shared().acquire(std::max<size_t>(total_bytes, 16u));
+            if (!dst_slot || (total_bytes > 0 && !dst_slot->cpu_data())) {
+                throw std::runtime_error("Failed to acquire BufferSlot for Batch slice");
+            }
+            const uint8_t* src_base =
+                static_cast<const uint8_t*>(slot_->cpu_data()) + desc_.byte_offset;
+            uint8_t* dst_base = static_cast<uint8_t*>(dst_slot->cpu_data());
+            const int64_t src_stride_elems = desc_.strides[0];
+            for (Py_ssize_t i = 0; i < slicelength; ++i) {
+                const int64_t src_idx = static_cast<int64_t>(start) + static_cast<int64_t>(i) * static_cast<int64_t>(step);
+                const size_t src_off = static_cast<size_t>(src_idx * src_stride_elems) * dt_sz;
+                const size_t dst_off = static_cast<size_t>(i) * frame_bytes;
+                if (frame_bytes > 0) {
+                    std::memcpy(dst_base + dst_off, src_base + src_off, frame_bytes);
+                }
+            }
+        }
+
+        TensorDesc new_desc = desc_;
+        new_desc.shape[0] = static_cast<int64_t>(slicelength);
+        new_desc.strides[0] = frame_elems;
+        new_desc.byte_offset = 0;
+        new_desc.nbytes = total_bytes;
+        return MetalTensor(std::move(dst_slot), std::move(new_desc));
+    }
+
     std::pair<int32_t, int32_t> dlpack_device() const noexcept {
         return {to_dl_device_type(desc_.device), 0};
     }
@@ -739,6 +821,10 @@ void bind_metal_tensor(nb::module_& m) {
              &MetalTensor::slice_first_dim,
              nb::arg("index"),
              "Return a 0-copy MetalTensor view slicing along dimension 0 (supports negative indices).")
+        .def("slice_first_dim_range",
+             &MetalTensor::slice_first_dim_range,
+             nb::arg("slice"),
+             "Return a MetalTensor slicing [start:stop:step] along dimension 0 (0-copy for step=1 or len<=1).")
         .def("__dlpack__",
              &MetalTensor::dlpack,
              nb::arg("stream") = nb::none(),

@@ -12,6 +12,7 @@ Covers:
 
 from __future__ import annotations
 
+from fractions import Fraction
 import gc
 import math
 import shutil
@@ -548,6 +549,33 @@ class TestEditListElstTrims:
                     f"elst trim ({trim_start}, {trim_end}) seek({seek_pos}): got id={decode_frame_id(sf)}, expected {m_ids[seek_pos]}"
                 )
 
+        # Verify RandomAccessDecoder / VideoReader honors the exact same edit-list visible range!
+        with metalcv.VideoReader(str(clip), format="RGB", dtype="uint8", layout="HWC", device="numpy") as vr:
+            assert len(vr) == expected_count
+            assert vr.info.frame_count == expected_count
+            batch_ends = vr.get_batch([0, -1])
+            assert decode_frame_id(batch_ends[0]) == pyav_ids[0]
+            assert decode_frame_id(batch_ends[1]) == pyav_ids[-1]
+
+            req = [expected_count - 1, 0, 5, 5, -1, expected_count // 2]
+            batch = vr.get_batch(req)
+            for slot, ridx in enumerate(req):
+                pos = ridx + expected_count if ridx < 0 else ridx
+                assert decode_frame_id(batch[slot]) == pyav_ids[pos]
+                mae = float(np.mean(np.abs(batch[slot].astype(np.float32) - pyav_frames[pos].astype(np.float32))))
+                assert mae < 2.5
+
+            ts0 = vr.get_frame_timestamp(0)
+            assert abs(ts0[0] - 0.0) < 2e-3
+            assert ts0[1] > ts0[0]
+
+            with pytest.raises((IndexError, ValueError)):
+                _ = vr.get_batch([expected_count])
+            with pytest.raises((IndexError, ValueError)):
+                _ = vr.get_batch([-(expected_count + 1)])
+            with pytest.raises((IndexError, ValueError)):
+                _ = vr[expected_count]
+
     @pytest.mark.parametrize("trim_start,trim_end", [(1, 0), (0, 1), (2, 2)])
     def test_elst_1frame_trim_60fps_matches_pyav(
         self,
@@ -579,6 +607,13 @@ class TestEditListElstTrims:
                 ok, sf = cap.read()
                 assert ok and decode_frame_id(sf) == m_ids[seek_pos]
 
+        with metalcv.VideoReader(str(clip), format="RGB", dtype="uint8", layout="HWC", device="numpy") as vr:
+            assert len(vr) == expected_count
+            assert vr.info.frame_count == expected_count
+            ends = vr.get_batch([0, -1])
+            assert decode_frame_id(ends[0]) == pyav_ids[0]
+            assert decode_frame_id(ends[1]) == pyav_ids[-1]
+
     @pytest.mark.parametrize("trim_start,trim_end", [(1, 0), (0, 1), (2, 2)])
     def test_elst_1frame_trim_120fps_and_seek_matches_pyav(
         self,
@@ -608,6 +643,13 @@ class TestEditListElstTrims:
                 assert cap.seek(seek_pos)
                 ok, sf = cap.read()
                 assert ok and decode_frame_id(sf) == m_ids[seek_pos]
+
+        with metalcv.VideoReader(str(clip), format="RGB", dtype="uint8", layout="HWC", device="numpy") as vr:
+            assert len(vr) == expected_count
+            assert vr.info.frame_count == expected_count
+            ends = vr.get_batch([0, -1])
+            assert decode_frame_id(ends[0]) == pyav_ids[0]
+            assert decode_frame_id(ends[1]) == pyav_ids[-1]
 
 
 # ---------------------------------------------------------------------------
@@ -1079,3 +1121,213 @@ class TestStreamDecoderCorruptedFailFast:
 
         gc.collect()
         assert metalcv.pool_stats().active_slots == 0
+
+
+# ---------------------------------------------------------------------------
+# 8. VFR real presentation timestamps (VideoReader + VideoCapture CAP_PROP_POS_MSEC)
+# ---------------------------------------------------------------------------
+
+
+def _build_vfr_fast_then_slow_mp4(dst: Path) -> Path:
+    """Create a 60-frame VFR H.264 MP4: frames 0..29 @ 30fps (0..1s), 30..59 @ 15fps (1..3s)."""
+    w, h, n = 320, 180, 60
+    tb = Fraction(1, 30000)
+    with av.open(str(dst), mode="w") as container:
+        stream = container.add_stream("libx264", rate=30)
+        stream.width = w
+        stream.height = h
+        stream.pix_fmt = "yuv420p"
+        stream.options = {"preset": "ultrafast", "crf": "18", "x264-params": "keyint=30:min-keyint=30:scenecut=0:bframes=2"}
+        stream.time_base = tb
+        stream.codec_context.time_base = tb
+
+        pts = 0
+        for i in range(n):
+            rgb = make_indexed_rgb_frame(w, h, i, n)
+            frame = av.VideoFrame.from_ndarray(rgb, format="rgb24")
+            frame.pts = pts
+            frame.time_base = tb
+            pts += 1000 if i < 30 else 2000  # 1/30s then 1/15s
+            for pkt in stream.encode(frame):
+                container.mux(pkt)
+        for pkt in stream.encode():
+            container.mux(pkt)
+    return dst
+
+
+class TestVfrTimestamps:
+    def test_vfr_video_reader_and_capture_timestamps_and_msec_seek(self, tmp_path: Path):
+        vfr_path = _build_vfr_fast_then_slow_mp4(tmp_path / "vfr_fast_slow_60f.mp4")
+
+        # Ground-truth PTS from PyAV
+        pyav_pts: list[float] = []
+        with av.open(str(vfr_path)) as c:
+            for f in c.decode(video=0):
+                pyav_pts.append(float(f.pts * f.time_base))
+        assert len(pyav_pts) == 60
+        assert abs(pyav_pts[0] - 0.0) < 1e-3
+        assert abs(pyav_pts[30] - 1.0) < 1e-3
+        assert abs(pyav_pts[59] - (1.0 + 29.0 / 15.0)) < 1e-3
+
+        # 1. VideoReader.get_frame_timestamp uses true PTS & duration (not idx / nominal_fps!)
+        with metalcv.VideoReader(str(vfr_path), device="numpy") as vr:
+            assert len(vr) == 60
+            ts30 = vr.get_frame_timestamp(30)
+            assert abs(ts30[0] - 1.0) < 2e-3, f"Expected frame 30 at 1.000s, got {ts30}"
+            assert abs((ts30[1] - ts30[0]) - (1.0 / 15.0)) < 5e-3
+
+            all_ts = vr.get_frame_timestamp(range(60))
+            assert len(all_ts) == 60
+            for idx, (start_s, end_s) in enumerate(all_ts):
+                assert abs(start_s - pyav_pts[idx]) < 2e-3, (
+                    f"VFR VideoReader ts mismatch at frame {idx}: got {start_s:.6f}, PyAV={pyav_pts[idx]:.6f}"
+                )
+                assert end_s > start_s
+            # Negative indexing
+            assert vr.get_frame_timestamp(-1) == all_ts[59]
+            with pytest.raises((IndexError, ValueError)):
+                _ = vr.get_frame_timestamp(60)
+
+        # 2. VideoCapture CAP_PROP_POS_MSEC read & millisecond seek on VFR
+        with metalcv.VideoCapture(str(vfr_path), format="RGB", dtype="uint8", layout="HWC", device="numpy") as cap:
+            assert abs(cap.get(metalcv.CAP_PROP_POS_MSEC) - 0.0) < 2.0
+
+            for idx in range(60):
+                ok, f = cap.read()
+                assert ok
+                assert decode_frame_id(f) == idx
+                pos_ms = cap.get(metalcv.CAP_PROP_POS_MSEC)
+                assert abs(pos_ms - pyav_pts[idx] * 1000.0) < 2.0, (
+                    f"VFR CAP_PROP_POS_MSEC mismatch after frame {idx}: got {pos_ms:.2f}ms, expected {pyav_pts[idx]*1000:.2f}ms"
+                )
+
+            # Millisecond seek right to the 1.000s VFR transition -> frame 30 (NOT frame 15/20!)
+            assert cap.set(metalcv.CAP_PROP_POS_MSEC, 1000.0)
+            assert int(cap.get(metalcv.CAP_PROP_POS_FRAMES)) == 30
+            assert abs(cap.get(metalcv.CAP_PROP_POS_MSEC) - 1000.0) < 2.0
+            ok, f30 = cap.read()
+            assert ok and decode_frame_id(f30) == 30
+            assert abs(cap.get(metalcv.CAP_PROP_POS_MSEC) - 1000.0) < 2.0
+
+            # Mid-frame timestamp (1030ms lies inside frame 30's [1000ms, 1066.7ms) display window)
+            assert cap.set(metalcv.CAP_PROP_POS_MSEC, 1030.0)
+            assert int(cap.get(metalcv.CAP_PROP_POS_FRAMES)) == 30
+            ok, f30_mid = cap.read()
+            assert ok and decode_frame_id(f30_mid) == 30
+
+            # Slow half seek: 2000.0ms -> frame 45 (1.0s + 15 * 1/15s)
+            assert cap.set(metalcv.CAP_PROP_POS_MSEC, 2000.0)
+            assert int(cap.get(metalcv.CAP_PROP_POS_FRAMES)) == 45
+            ok, f45 = cap.read()
+            assert ok and decode_frame_id(f45) == 45
+            assert abs(cap.get(metalcv.CAP_PROP_POS_MSEC) - 2000.0) < 2.0
+
+            # Invalid / out-of-range millisecond seeks return False
+            assert cap.set(metalcv.CAP_PROP_POS_MSEC, -5.0) is False
+            assert cap.set(metalcv.CAP_PROP_POS_MSEC, 99999.0) is False
+
+    def test_elst_trimmed_clip_msec_seek_and_timestamps_on_fallback_path(
+        self, h264_elst_base_30fps: Path, tmp_path: Path
+    ):
+        """Verify AVAssetReader fallback path (elst-trimmed clip) also reports edited CAP_PROP_POS_MSEC."""
+        trimmed = _patch_mp4_elst_trim(
+            h264_elst_base_30fps,
+            tmp_path / "elst_msec_30fps_s2_e2.mp4",
+            fps=30,
+            total_frames=60,
+            trim_start_frames=2,
+            trim_end_frames=2,
+        )
+        with metalcv.VideoCapture(str(trimmed), format="RGB", dtype="uint8", layout="HWC", device="numpy") as cap:
+            assert cap.frame_count == 56
+            # Seek to 500ms -> edited frame 15 -> raw frame ID 17!
+            assert cap.set(metalcv.CAP_PROP_POS_MSEC, 500.0)
+            assert int(cap.get(metalcv.CAP_PROP_POS_FRAMES)) == 15
+            assert abs(cap.get(metalcv.CAP_PROP_POS_MSEC) - 500.0) < 3.0
+            ok, f = cap.read()
+            assert ok and decode_frame_id(f) == 17
+
+
+# ---------------------------------------------------------------------------
+# 9. DualGateBufferPool configurable idle byte budget
+# ---------------------------------------------------------------------------
+
+
+class TestBufferPoolIdleByteBudget:
+    def test_eager_idle_byte_budget_on_slot_release_and_same_size_reuse(
+        self, h264_bpyramid_path: Path
+    ):
+        orig_budget = metalcv.pool_soft_max_idle_bytes()
+        try:
+            gc.collect()
+            metalcv.pool_trim()
+            # Default budget is 64 MiB (67,108,864 bytes)
+            assert orig_budget == 64 * 1024 * 1024
+
+            with metalcv.VideoReader(str(h264_bpyramid_path), device="raw") as vr:
+                # 1. Within-budget 37.5 MiB batch stays warm on release for zero-alloc same-size reuse
+                b1 = vr.get_batch(
+                    list(range(8)), resize=(640, 640), format="RGB", dtype="float32", layout="HWC"
+                )
+                assert b1.nbytes == 8 * 640 * 640 * 3 * 4
+                del b1
+                gc.collect()
+
+                st_after_b1 = metalcv.pool_stats()
+                assert st_after_b1.active_slots == 0
+                assert 35 * 1024 * 1024 <= st_after_b1.idle_bytes <= orig_budget
+
+                alloc_before_b2 = st_after_b1.allocated_count
+                reclaim_before_b2 = st_after_b1.reclaimed_count
+                b2 = vr.get_batch(
+                    list(range(8, 16)), resize=(640, 640), format="RGB", dtype="float32", layout="HWC"
+                )
+                st_during_b2 = metalcv.pool_stats()
+                assert st_during_b2.reclaimed_count == reclaim_before_b2 + 1
+                assert st_during_b2.allocated_count == alloc_before_b2
+                del b2
+                gc.collect()
+
+                # 2. Oversized 75 MiB batch under 64 MiB default budget is EAGERLY evicted on release!
+                b_over = vr.get_batch(
+                    list(range(16)), resize=(640, 640), format="RGB", dtype="float32", layout="HWC"
+                )
+                assert b_over.nbytes == 16 * 640 * 640 * 3 * 4
+                del b_over
+                gc.collect()
+                st_after_over = metalcv.pool_stats()
+                assert st_after_over.active_slots == 0
+                assert st_after_over.idle_bytes <= orig_budget
+
+                # 3. Tight budget (1 MiB): releasing a 64 MiB batch drops idle_bytes <= 1 MiB IMMEDIATELY
+                #    without requiring a subsequent acquire() or pool_trim()!
+                metalcv.pool_set_soft_max_idle_bytes(1 * 1024 * 1024)
+                b64 = vr.get_batch(
+                    [0, 1, 2, 3], resize=(1024, 1024), format="RGBA", dtype="float32", layout="HWC"
+                )
+                assert b64.nbytes == 64 * 1024 * 1024
+                del b64
+                gc.collect()
+                st_tight = metalcv.pool_stats()
+                assert st_tight.active_slots == 0
+                assert st_tight.idle_bytes <= 1 * 1024 * 1024, (
+                    f"Expected eager eviction under 1 MiB budget immediately on release, got {st_tight}"
+                )
+
+                # 4. Lowering pool_set_soft_max_idle_bytes immediately trims existing warm slots
+                metalcv.pool_set_soft_max_idle_bytes(orig_budget)
+                b3 = vr.get_batch(
+                    list(range(8)), resize=(640, 640), format="RGB", dtype="float32", layout="HWC"
+                )
+                del b3
+                gc.collect()
+                assert metalcv.pool_stats().idle_bytes >= 35 * 1024 * 1024
+
+                metalcv.pool_set_soft_max_idle_bytes(4 * 1024 * 1024)
+                assert metalcv.pool_soft_max_idle_bytes() == 4 * 1024 * 1024
+                st_trimmed = metalcv.pool_stats()
+                assert st_trimmed.idle_bytes <= 4 * 1024 * 1024
+                assert st_trimmed.total_bytes <= 4 * 1024 * 1024
+        finally:
+            metalcv.pool_set_soft_max_idle_bytes(orig_budget)
+            metalcv.pool_trim()

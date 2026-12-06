@@ -86,6 +86,7 @@ struct BatchDecodeContext {
     std::mutex mutex;
     std::vector<uint64_t> tickets;
     OSStatus first_error = noErr;
+    std::string error_msg;
 };
 
 struct TargetDispatch {
@@ -121,35 +122,52 @@ void vt_decompression_callback(void* /*decompressionOutputRefCon*/,
 
     auto* target = static_cast<TargetDispatch*>(sourceFrameRefCon);
     BatchDecodeContext* ctx = target->ctx;
-    if (status != noErr || imageBuffer == nullptr) {
+    try {
+        if (status != noErr || imageBuffer == nullptr) {
+            std::lock_guard<std::mutex> lock(ctx->mutex);
+            if (ctx->first_error == noErr) {
+                ctx->first_error = (status != noErr) ? status : -1;
+                ctx->error_msg = "VideoToolbox decompression failed (OSStatus=" +
+                                 std::to_string(static_cast<int>(ctx->first_error)) + ")";
+            }
+            return;
+        }
+
+        @autoreleasepool {
+            detail::patch_guessed_color_attachments(
+                imageBuffer,
+                ctx->explicit_ycbcr_matrix,
+                ctx->explicit_color_primaries,
+                ctx->explicit_transfer_function);
+            auto& processor = MetalProcessor::shared();
+            for (size_t out_pos : target->out_positions) {
+                const size_t elem_offset = out_pos * ctx->frame_elems;
+                const uint64_t ticket = processor.enqueue_frame(
+                    imageBuffer, ctx->resolved_cfg, ctx->batch_slot, elem_offset, nullptr);
+                std::lock_guard<std::mutex> lock(ctx->mutex);
+                if (ticket == 0) {
+                    if (ctx->first_error == noErr) {
+                        ctx->first_error = -1;
+                        ctx->error_msg = "MetalProcessor::enqueue_frame failed during get_batch";
+                    }
+                } else {
+                    ctx->tickets.push_back(ticket);
+                }
+            }
+            target->delivered.store(true, std::memory_order_release);
+        }
+    } catch (const std::exception& e) {
         std::lock_guard<std::mutex> lock(ctx->mutex);
         if (ctx->first_error == noErr) {
-            ctx->first_error = (status != noErr) ? status : -1;
+            ctx->first_error = -1;
+            ctx->error_msg = e.what();
         }
-        return;
-    }
-
-    @autoreleasepool {
-        detail::patch_guessed_color_attachments(
-            imageBuffer,
-            ctx->explicit_ycbcr_matrix,
-            ctx->explicit_color_primaries,
-            ctx->explicit_transfer_function);
-        auto& processor = MetalProcessor::shared();
-        for (size_t out_pos : target->out_positions) {
-            const size_t elem_offset = out_pos * ctx->frame_elems;
-            const uint64_t ticket = processor.enqueue_frame(
-                imageBuffer, ctx->resolved_cfg, ctx->batch_slot, elem_offset, nullptr);
-            std::lock_guard<std::mutex> lock(ctx->mutex);
-            if (ticket == 0) {
-                if (ctx->first_error == noErr) {
-                    ctx->first_error = -1;
-                }
-            } else {
-                ctx->tickets.push_back(ticket);
-            }
+    } catch (...) {
+        std::lock_guard<std::mutex> lock(ctx->mutex);
+        if (ctx->first_error == noErr) {
+            ctx->first_error = -1;
+            ctx->error_msg = "Unknown exception in VideoToolbox batch callback";
         }
-        target->delivered.store(true, std::memory_order_release);
     }
 }
 
@@ -211,22 +229,13 @@ bool inspect_samplebuffer_nal_is_nonref(CMSampleBufferRef sbuf,
     return found_vcl;
 }
 
-const VideoInfo& empty_video_info() {
-    static const VideoInfo kEmpty{};
-    return kEmpty;
-}
-
-const std::string& empty_string() {
-    static const std::string kEmpty{};
-    return kEmpty;
-}
-
 }  // namespace
 
 struct RandomAccessDecoder::Impl {
     std::mutex decode_mutex;
     std::mutex generator_mutex;
-    std::mutex error_mutex;
+    mutable std::mutex error_mutex;
+    mutable std::mutex meta_mutex;
 
     AVURLAsset* asset = nil;
     AVAssetTrack* track = nil;
@@ -254,6 +263,8 @@ struct RandomAccessDecoder::Impl {
     bool pool_stop = false;
     uint64_t pool_generation = 0;
     size_t pool_active_workers = 0;
+    bool pool_worker_error = false;
+    std::string pool_worker_error_msg;
     std::function<void(size_t)> pool_task;
 
     VideoInfo info{};
@@ -265,16 +276,18 @@ struct RandomAccessDecoder::Impl {
     bool is_hevc = false;
     bool is_av1 = false;
     int nal_length_size = 4;
-    bool opened = false;
+    std::atomic<bool> opened{false};
+    std::atomic<int64_t> cached_frame_count{0};
     std::string last_error;
 
     // HEVC SPS/PPS + lazily cached per-sample RPS metadata.
     detail::HevcParamSets hevc_ps;
     std::vector<CachedHevcFrame> hevc_cache;
 
-    // Decode-order indexed sample table + presentation-order -> decode-order map.
+    // Decode-order indexed sample table + visible presentation-order -> decode-order map & timestamps.
     std::vector<SampleMeta> samples;
     std::vector<int64_t> pts_to_decode;
+    std::vector<std::pair<double, double>> frame_timestamps;
 
     // Persistent DPB state across consecutive synchronous single-frame calls (on vt_sessions[0]).
     bool dpb_valid = false;
@@ -286,6 +299,21 @@ struct RandomAccessDecoder::Impl {
     void set_error(const std::string& msg) {
         std::lock_guard<std::mutex> lk(error_mutex);
         last_error = msg;
+    }
+
+    void clear_error() {
+        std::lock_guard<std::mutex> lk(error_mutex);
+        last_error.clear();
+    }
+
+    std::string get_error() const {
+        std::lock_guard<std::mutex> lk(error_mutex);
+        return last_error;
+    }
+
+    VideoInfo get_info_snapshot() const {
+        std::lock_guard<std::mutex> lk(meta_mutex);
+        return info;
     }
 
     static size_t hw_parallel_sessions() noexcept {
@@ -317,8 +345,23 @@ struct RandomAccessDecoder::Impl {
                         seen_gen = pool_generation;
                         fn = pool_task;
                     }
-                    if (fn) {
-                        fn(wi);
+                    try {
+                        if (fn) {
+                            fn(wi);
+                        }
+                    } catch (const std::exception& e) {
+                        std::lock_guard<std::mutex> lk(pool_mutex);
+                        if (!pool_worker_error) {
+                            pool_worker_error = true;
+                            pool_worker_error_msg = e.what();
+                        }
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lk(pool_mutex);
+                        if (!pool_worker_error) {
+                            pool_worker_error = true;
+                            pool_worker_error_msg =
+                                "Unknown exception in RandomAccessDecoder worker thread";
+                        }
                     }
                     {
                         std::lock_guard<std::mutex> lk(pool_mutex);
@@ -358,6 +401,8 @@ struct RandomAccessDecoder::Impl {
         const size_t bg_threads = worker_threads.size();
         {
             std::lock_guard<std::mutex> lk(pool_mutex);
+            pool_worker_error = false;
+            pool_worker_error_msg.clear();
             pool_task = [num_workers, &fn](size_t wi) {
                 if (wi < num_workers) {
                     fn(wi);
@@ -371,9 +416,20 @@ struct RandomAccessDecoder::Impl {
         // Calling thread executes worker 0 immediately with zero wakeup latency.
         fn(0u);
 
-        std::unique_lock<std::mutex> lk(pool_mutex);
-        pool_done_cv.wait(lk, [&]() { return pool_active_workers == 0; });
-        pool_task = nullptr;
+        bool had_error = false;
+        std::string err_msg;
+        {
+            std::unique_lock<std::mutex> lk(pool_mutex);
+            pool_done_cv.wait(lk, [&]() { return pool_active_workers == 0; });
+            pool_task = nullptr;
+            had_error = pool_worker_error;
+            err_msg = std::move(pool_worker_error_msg);
+            pool_worker_error = false;
+        }
+        if (had_error) {
+            set_error(err_msg);
+            throw std::runtime_error(err_msg);
+        }
     }
 
     void destroy_vt_session(size_t w) {
@@ -875,18 +931,18 @@ struct RandomAccessDecoder::Impl {
     bool open(const std::string& path) {
         std::lock_guard<std::mutex> lock(decode_mutex);
         close_locked();
-        last_error.clear();
+        clear_error();
 
         init_videotoolbox_once();
         if (!MetalProcessor::shared().init()) {
-            last_error = "Failed to initialize MetalProcessor";
+            set_error("Failed to initialize MetalProcessor");
             return false;
         }
 
         @autoreleasepool {
             NSString* ns_path = [NSString stringWithUTF8String:path.c_str()];
             if (!ns_path || ![[NSFileManager defaultManager] fileExistsAtPath:ns_path]) {
-                last_error = "Video file not found: " + path;
+                set_error("Video file not found: " + path);
                 return false;
             }
 
@@ -894,20 +950,20 @@ struct RandomAccessDecoder::Impl {
             NSDictionary* opts = @{AVURLAssetPreferPreciseDurationAndTimingKey : @YES};
             AVURLAsset* new_asset = [AVURLAsset URLAssetWithURL:url options:opts];
             if (!new_asset) {
-                last_error = "Failed to open AVURLAsset: " + path;
+                set_error("Failed to open AVURLAsset: " + path);
                 return false;
             }
 
             std::string track_err;
             AVAssetTrack* new_track = detail::load_first_video_track(new_asset, track_err);
             if (!new_track) {
-                last_error = track_err;
+                set_error(track_err);
                 return false;
             }
 
             AVSampleCursor* first_cursor = [new_track makeSampleCursorAtFirstSampleInDecodeOrder];
             if (!first_cursor) {
-                last_error = "Failed to create AVSampleCursor for video track";
+                set_error("Failed to create AVSampleCursor for video track");
                 return false;
             }
 
@@ -1037,23 +1093,44 @@ struct RandomAccessDecoder::Impl {
                 for (auto fd : new_fmts) {
                     if (fd) CFRelease(fd);
                 }
-                last_error = "Video track contains zero samples";
+                set_error("Video track contains zero samples");
                 return false;
             }
 
             const size_t n_samples = table.size();
-            std::vector<int64_t> pts_map(n_samples);
-            std::iota(pts_map.begin(), pts_map.end(), int64_t{0});
-            std::stable_sort(pts_map.begin(), pts_map.end(), [&](int64_t a, int64_t b) {
+            std::vector<int64_t> raw_pts_order(n_samples);
+            std::iota(raw_pts_order.begin(), raw_pts_order.end(), int64_t{0});
+            std::stable_sort(raw_pts_order.begin(), raw_pts_order.end(), [&](int64_t a, int64_t b) {
                 return CMTimeCompare(table[static_cast<size_t>(a)].pts,
                                      table[static_cast<size_t>(b)].pts) < 0;
             });
             for (size_t p = 0; p < n_samples; ++p) {
-                table[static_cast<size_t>(pts_map[p])].pts_idx = static_cast<int64_t>(p);
+                table[static_cast<size_t>(raw_pts_order[p])].pts_idx = static_cast<int64_t>(p);
+            }
+
+            // Build visible user-indexed timeline honoring MP4 edit lists (track.segments) while
+            // retaining the full raw decode-order `table` so pre-edit reference frames decode cleanly.
+            const double hint_fps = static_cast<double>(new_track.nominalFrameRate);
+            std::vector<detail::VisibleFrameEntry> visible = detail::build_visible_frames(
+                new_track,
+                raw_pts_order,
+                [&](int64_t d) {
+                    const SampleMeta& s = table[static_cast<size_t>(d)];
+                    return std::pair<CMTime, CMTime>{s.pts, s.duration};
+                },
+                hint_fps);
+
+            std::vector<int64_t> pts_map;
+            std::vector<std::pair<double, double>> visible_ts;
+            pts_map.reserve(visible.size());
+            visible_ts.reserve(visible.size());
+            for (const auto& vf : visible) {
+                pts_map.push_back(vf.decode_idx);
+                visible_ts.emplace_back(vf.pts_sec, vf.end_sec);
             }
 
             detail::TrackFormatAnalysis analysis = detail::analyze_video_track(
-                new_asset, new_track, static_cast<int64_t>(n_samples));
+                new_asset, new_track, static_cast<int64_t>(pts_map.size()));
 
             AVSampleBufferGenerator* new_gen =
                 [[AVSampleBufferGenerator alloc] initWithAsset:new_asset timebase:NULL];
@@ -1061,7 +1138,7 @@ struct RandomAccessDecoder::Impl {
                 for (auto fd : new_fmts) {
                     if (fd) CFRelease(fd);
                 }
-                last_error = "Failed to initialize AVSampleBufferGenerator";
+                set_error("Failed to initialize AVSampleBufferGenerator");
                 return false;
             }
 
@@ -1128,7 +1205,6 @@ struct RandomAccessDecoder::Impl {
             cursor = first_cursor;
             cursor_decode_idx = 0;
             format_descs = std::move(new_fmts);
-            info = analysis.info;
             explicit_ycbcr_matrix = analysis.explicit_ycbcr_matrix;
             explicit_color_primaries = analysis.explicit_color_primaries;
             explicit_transfer_function = analysis.explicit_transfer_function;
@@ -1138,7 +1214,15 @@ struct RandomAccessDecoder::Impl {
             nal_length_size = analysis.nal_length_size;
             samples = std::move(table);
             pts_to_decode = std::move(pts_map);
-            opened = true;
+            cached_frame_count.store(static_cast<int64_t>(pts_to_decode.size()),
+                                     std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> mlk(meta_mutex);
+                info = analysis.info;
+                info.frame_count = static_cast<int64_t>(pts_to_decode.size());
+                frame_timestamps = std::move(visible_ts);
+            }
+            opened.store(true, std::memory_order_release);
             return true;
         }
     }
@@ -1262,18 +1346,21 @@ struct RandomAccessDecoder::Impl {
     }
 
     BatchResult get_batch(const std::vector<int64_t>& raw_indices, const PreprocessConfig& cfg) {
+        require_valid_preprocess_config(cfg);
+
         std::lock_guard<std::mutex> lock(decode_mutex);
-        if (!opened) {
+        if (!opened.load(std::memory_order_acquire)) {
             throw std::runtime_error("RandomAccessDecoder is not opened");
         }
 
         const int64_t total_frames = static_cast<int64_t>(pts_to_decode.size());
         const size_t batch_size = raw_indices.size();
 
-        const bool track_swapped = (info.rotation == 90 || info.rotation == 270);
-        const int32_t raw_w = track_swapped ? info.height : info.width;
-        const int32_t raw_h = track_swapped ? info.width : info.height;
-        const int32_t eff_rot = cfg.effective_rotation(info.rotation);
+        const VideoInfo info_snap = get_info_snapshot();
+        const bool track_swapped = (info_snap.rotation == 90 || info_snap.rotation == 270);
+        const int32_t raw_w = track_swapped ? info_snap.height : info_snap.width;
+        const int32_t raw_h = track_swapped ? info_snap.width : info_snap.height;
+        const int32_t eff_rot = cfg.effective_rotation(info_snap.rotation);
         const bool eff_swapped = (eff_rot == 90 || eff_rot == 270);
         const int32_t oriented_w = eff_swapped ? raw_h : raw_w;
         const int32_t oriented_h = eff_swapped ? raw_w : raw_h;
@@ -1281,6 +1368,15 @@ struct RandomAccessDecoder::Impl {
         int32_t out_w = 0;
         int32_t out_h = 0;
         cfg.resolve_dimensions(oriented_w, oriented_h, out_w, out_h);
+        if (out_w <= 0 || out_h <= 0 ||
+            out_w > kMaxOutputDimension || out_h > kMaxOutputDimension) {
+            const std::string msg =
+                "Requested output dimensions (" + std::to_string(out_w) + "x" +
+                std::to_string(out_h) + ") exceed maximum supported dimension (" +
+                std::to_string(kMaxOutputDimension) + ")";
+            set_error(msg);
+            throw std::invalid_argument(msg);
+        }
 
         PreprocessConfig resolved_cfg = cfg;
         resolved_cfg.width = out_w;
@@ -1292,7 +1388,12 @@ struct RandomAccessDecoder::Impl {
             empty_res.desc = TensorDesc::make_batch(
                 0, out_h, out_w, resolved_cfg.format, resolved_cfg.dtype, resolved_cfg.layout,
                 Device::METAL);
-            empty_res.buffer = DualGateBufferPool::shared().acquire(64);
+            try {
+                empty_res.buffer = DualGateBufferPool::shared().acquire(64);
+            } catch (const std::exception& e) {
+                set_error(e.what());
+                throw;
+            }
             return empty_res;
         }
 
@@ -1320,14 +1421,26 @@ struct RandomAccessDecoder::Impl {
                       return a.first < b.first || (a.first == b.first && a.second < b.second);
                   });
 
-        const size_t frame_elems = resolved_cfg.frame_elements(out_w, out_h);
-        const size_t frame_bytes = resolved_cfg.frame_bytes(out_w, out_h);
-        const size_t total_bytes = batch_size * frame_bytes;
+        size_t frame_elems = 0;
+        size_t total_bytes = 0;
+        if (!resolved_cfg.try_frame_elements(out_w, out_h, frame_elems) ||
+            !resolved_cfg.try_batch_bytes(batch_size, out_w, out_h, total_bytes)) {
+            const std::string msg = "Requested batch byte size overflows size_t";
+            set_error(msg);
+            throw std::runtime_error(msg);
+        }
 
-        std::shared_ptr<BufferSlot> batch_slot = DualGateBufferPool::shared().acquire(total_bytes);
+        std::shared_ptr<BufferSlot> batch_slot;
+        try {
+            batch_slot = DualGateBufferPool::shared().acquire(total_bytes);
+        } catch (const std::exception& e) {
+            set_error(e.what());
+            throw;
+        }
         if (!batch_slot) {
-            last_error = "Failed to acquire contiguous batch BufferSlot";
-            throw std::runtime_error(last_error);
+            const std::string msg = "Failed to acquire contiguous batch BufferSlot";
+            set_error(msg);
+            throw std::runtime_error(msg);
         }
 
         BatchDecodeContext ctx;
@@ -1418,16 +1531,25 @@ struct RandomAccessDecoder::Impl {
             spans[0].resume_from_dpb = true;
         }
 
-        auto drain_enqueued_tickets = [&]() {
+        auto drain_enqueued_tickets = [&]() -> std::string {
             auto& proc = MetalProcessor::shared();
             std::vector<uint64_t> pending;
             {
                 std::lock_guard<std::mutex> ctx_lock(ctx.mutex);
                 pending.swap(ctx.tickets);
             }
+            std::string first_gpu_err;
             for (uint64_t t : pending) {
-                proc.wait_ticket(t);
+                if (t != 0) {
+                    std::string err;
+                    if (!proc.wait_ticket(t, &err) && first_gpu_err.empty()) {
+                        first_gpu_err = err.empty()
+                                            ? "Metal command buffer execution failed"
+                                            : err;
+                    }
+                }
             }
+            return first_gpu_err;
         };
 
         // Execute GOP spans (parallel multi-session for >= 2 spans, single-session for 1 span).
@@ -1451,6 +1573,7 @@ struct RandomAccessDecoder::Impl {
                     {
                         std::lock_guard<std::mutex> ctx_lock(ctx.mutex);
                         ctx.first_error = noErr;
+                        ctx.error_msg.clear();
                     }
                     DecodeSpan retry_sp = sp;
                     retry_sp.start_decode_idx = sp.span_start_keyframe_idx;
@@ -1458,14 +1581,14 @@ struct RandomAccessDecoder::Impl {
                     plan_span_keep_list(retry_sp, targets, /*allow_skip=*/false, /*allow_rps=*/false);
                     if (!execute_span_on_worker(
                             0u, retry_sp, targets, /*use_async=*/true, /*allow_skip=*/false)) {
-                        drain_enqueued_tickets();
-                        throw std::runtime_error(last_error.empty() ? "Batch decode failed"
-                                                                    : last_error);
+                        (void)drain_enqueued_tickets();
+                        const std::string err = get_error();
+                        throw std::runtime_error(err.empty() ? "Batch decode failed" : err);
                     }
                 } else {
-                    drain_enqueued_tickets();
-                    throw std::runtime_error(last_error.empty() ? "Batch decode failed"
-                                                                : last_error);
+                    (void)drain_enqueued_tickets();
+                    const std::string err = get_error();
+                    throw std::runtime_error(err.empty() ? "Batch decode failed" : err);
                 }
             }
         } else {
@@ -1501,19 +1624,24 @@ struct RandomAccessDecoder::Impl {
             std::atomic<size_t> next_job{0};
             std::vector<uint8_t> span_failed(spans.size(), 0);
 
-            run_parallel_workers(num_workers, [&](size_t worker_idx) {
-                while (true) {
-                    const size_t job = next_job.fetch_add(1u, std::memory_order_relaxed);
-                    if (job >= order.size()) {
-                        break;
+            try {
+                run_parallel_workers(num_workers, [&](size_t worker_idx) {
+                    while (true) {
+                        const size_t job = next_job.fetch_add(1u, std::memory_order_relaxed);
+                        if (job >= order.size()) {
+                            break;
+                        }
+                        const size_t si = order[job];
+                        if (!execute_span_on_worker(
+                                worker_idx, spans[si], targets, /*use_async=*/true, /*allow_skip=*/true)) {
+                            span_failed[si] = 1;
+                        }
                     }
-                    const size_t si = order[job];
-                    if (!execute_span_on_worker(
-                            worker_idx, spans[si], targets, /*use_async=*/true, /*allow_skip=*/true)) {
-                        span_failed[si] = 1;
-                    }
-                }
-            });
+                });
+            } catch (...) {
+                (void)drain_enqueued_tickets();
+                throw;
+            }
 
             // Retry any span that failed (e.g., aggressive RPS or transient error) cleanly on worker 0.
             for (size_t si = 0; si < spans.size(); ++si) {
@@ -1521,6 +1649,7 @@ struct RandomAccessDecoder::Impl {
                 {
                     std::lock_guard<std::mutex> ctx_lock(ctx.mutex);
                     ctx.first_error = noErr;
+                    ctx.error_msg.clear();
                 }
                 DecodeSpan retry_sp = spans[si];
                 retry_sp.start_decode_idx = retry_sp.span_start_keyframe_idx;
@@ -1528,9 +1657,9 @@ struct RandomAccessDecoder::Impl {
                 plan_span_keep_list(retry_sp, targets, /*allow_skip=*/false, /*allow_rps=*/false);
                 if (!execute_span_on_worker(
                         0u, retry_sp, targets, /*use_async=*/true, /*allow_skip=*/false)) {
-                    drain_enqueued_tickets();
-                    throw std::runtime_error(last_error.empty() ? "Batch decode failed"
-                                                                : last_error);
+                    (void)drain_enqueued_tickets();
+                    const std::string err = get_error();
+                    throw std::runtime_error(err.empty() ? "Batch decode failed" : err);
                 }
             }
         }
@@ -1557,31 +1686,44 @@ struct RandomAccessDecoder::Impl {
                 {
                     std::lock_guard<std::mutex> ctx_lock(ctx.mutex);
                     ctx.first_error = noErr;
+                    ctx.error_msg.clear();
                 }
 
                 if (!execute_span_on_worker(
                         0u, fallback_sp, targets, /*use_async=*/true, /*allow_skip=*/false) ||
                     !targets[ti].delivered.load(std::memory_order_acquire)) {
-                    drain_enqueued_tickets();
-                    last_error = "Failed to decode frame at decode_idx=" + std::to_string(d);
-                    throw std::runtime_error(last_error);
+                    (void)drain_enqueued_tickets();
+                    const std::string msg = "Failed to decode frame at decode_idx=" + std::to_string(d);
+                    set_error(msg);
+                    throw std::runtime_error(msg);
                 }
             }
         }
 
         // Wait for all enqueued Metal compute passes writing into batch_slot to finish.
-        drain_enqueued_tickets();
+        const std::string gpu_err = drain_enqueued_tickets();
 
         OSStatus callback_err = noErr;
+        std::string callback_err_msg;
         {
             std::lock_guard<std::mutex> ctx_lock(ctx.mutex);
             callback_err = ctx.first_error;
+            callback_err_msg = ctx.error_msg;
         }
 
         if (callback_err != noErr) {
-            last_error = "VideoToolbox / Metal error during get_batch (code=" +
-                         std::to_string(static_cast<int>(callback_err)) + ")";
-            throw std::runtime_error(last_error);
+            const std::string msg =
+                !callback_err_msg.empty()
+                    ? callback_err_msg
+                    : ("VideoToolbox / Metal error during get_batch (code=" +
+                       std::to_string(static_cast<int>(callback_err)) + ")");
+            set_error(msg);
+            throw std::runtime_error(msg);
+        }
+
+        if (!gpu_err.empty()) {
+            set_error(gpu_err);
+            throw std::runtime_error(gpu_err);
         }
 
         BatchResult result;
@@ -1599,6 +1741,8 @@ struct RandomAccessDecoder::Impl {
     }
 
     void close_locked() {
+        opened.store(false, std::memory_order_release);
+        cached_frame_count.store(0, std::memory_order_release);
         stop_worker_pool();
         destroy_all_vt_sessions();
         // Unmap file ONLY AFTER all VT sessions have waited & invalidated!
@@ -1621,8 +1765,53 @@ struct RandomAccessDecoder::Impl {
         cursor_decode_idx = 0;
         samples.clear();
         pts_to_decode.clear();
-        info = VideoInfo{};
-        opened = false;
+        {
+            std::lock_guard<std::mutex> mlk(meta_mutex);
+            frame_timestamps.clear();
+            info = VideoInfo{};
+        }
+    }
+
+    std::pair<double, double> get_frame_timestamp(int64_t raw_index) {
+        std::lock_guard<std::mutex> mlk(meta_mutex);
+        if (!opened.load(std::memory_order_acquire)) {
+            throw std::runtime_error("RandomAccessDecoder is not opened");
+        }
+        const int64_t total = static_cast<int64_t>(frame_timestamps.size());
+        int64_t idx = raw_index;
+        if (idx < 0) {
+            idx += total;
+        }
+        if (idx < 0 || idx >= total) {
+            throw std::out_of_range(
+                "Frame index " + std::to_string(raw_index) +
+                " out of range for video with " + std::to_string(total) + " frames");
+        }
+        return frame_timestamps[static_cast<size_t>(idx)];
+    }
+
+    std::vector<std::pair<double, double>> get_frame_timestamps(
+        const std::vector<int64_t>& raw_indices) {
+        std::lock_guard<std::mutex> mlk(meta_mutex);
+        if (!opened.load(std::memory_order_acquire)) {
+            throw std::runtime_error("RandomAccessDecoder is not opened");
+        }
+        const int64_t total = static_cast<int64_t>(frame_timestamps.size());
+        std::vector<std::pair<double, double>> out;
+        out.reserve(raw_indices.size());
+        for (int64_t raw_index : raw_indices) {
+            int64_t idx = raw_index;
+            if (idx < 0) {
+                idx += total;
+            }
+            if (idx < 0 || idx >= total) {
+                throw std::out_of_range(
+                    "Frame index " + std::to_string(raw_index) +
+                    " out of range for video with " + std::to_string(total) + " frames");
+            }
+            out.push_back(frame_timestamps[static_cast<size_t>(idx)]);
+        }
+        return out;
     }
 
     void close() {
@@ -1643,12 +1832,27 @@ bool RandomAccessDecoder::open(const std::string& path) {
     return impl_->open(path);
 }
 
-const VideoInfo& RandomAccessDecoder::info() const {
-    return impl_ ? impl_->info : empty_video_info();
+VideoInfo RandomAccessDecoder::info() const {
+    return impl_ ? impl_->get_info_snapshot() : VideoInfo{};
 }
 
 int64_t RandomAccessDecoder::frame_count() const noexcept {
-    return impl_ ? static_cast<int64_t>(impl_->pts_to_decode.size()) : 0;
+    return impl_ ? impl_->cached_frame_count.load(std::memory_order_acquire) : 0;
+}
+
+std::pair<double, double> RandomAccessDecoder::frame_timestamp(int64_t index) const {
+    if (!impl_) {
+        throw std::runtime_error("RandomAccessDecoder is not opened");
+    }
+    return impl_->get_frame_timestamp(index);
+}
+
+std::vector<std::pair<double, double>> RandomAccessDecoder::frame_timestamps(
+    const std::vector<int64_t>& indices) const {
+    if (!impl_) {
+        throw std::runtime_error("RandomAccessDecoder is not opened");
+    }
+    return impl_->get_frame_timestamps(indices);
 }
 
 BatchResult RandomAccessDecoder::get_batch(const std::vector<int64_t>& indices,
@@ -1666,11 +1870,11 @@ void RandomAccessDecoder::close() {
 }
 
 bool RandomAccessDecoder::is_opened() const noexcept {
-    return impl_ && impl_->opened;
+    return impl_ && impl_->opened.load(std::memory_order_acquire);
 }
 
-const std::string& RandomAccessDecoder::last_error() const noexcept {
-    return impl_ ? impl_->last_error : empty_string();
+std::string RandomAccessDecoder::last_error() const {
+    return impl_ ? impl_->get_error() : std::string{};
 }
 
 }  // namespace metalcv

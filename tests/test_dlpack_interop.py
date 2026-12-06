@@ -10,9 +10,6 @@ import pytest
 
 import metalcv
 
-torch = pytest.importorskip("torch")
-mx = pytest.importorskip("mlx.core")
-
 
 class TestNumPyZeroCopy:
     @pytest.mark.parametrize("dtype,np_dtype", [("uint8", np.uint8), ("float16", np.float16), ("float32", np.float32)])
@@ -98,6 +95,7 @@ class TestNumPyZeroCopy:
 
 class TestPyTorchMPSInterop:
     def test_mps_from_dlpack_conv2d_sdpa_slice_backward(self, h264_bpyramid_path: Path):
+        torch = pytest.importorskip("torch")
         assert torch.backends.mps.is_available(), "PyTorch MPS must be available on Apple Silicon"
 
         with metalcv.VideoReader(str(h264_bpyramid_path), device="raw") as vr:
@@ -146,6 +144,7 @@ class TestPyTorchMPSInterop:
         immediately calls `get_batch` with different frames to provoke buffer pool reuse.
         Gate 2 (`CFGetRetainCount == 1`) MUST prevent any slot overwrite -> 0% corruption!
         """
+        torch = pytest.importorskip("torch")
         assert torch.backends.mps.is_available()
         torch.manual_seed(42)
         W = (torch.randn(4096, 4096, device="mps", dtype=torch.float32) * 0.01).contiguous()
@@ -230,6 +229,7 @@ class TestPyTorchMPSInterop:
 
     def test_mps_async_matmul_corruption_stress_stream_capture(self, h264_bpyramid_path: Path):
         """Also verify Dual-Gate Reclamation under VideoCapture streaming with 4096x4096 MPS matmuls."""
+        torch = pytest.importorskip("torch")
         assert torch.backends.mps.is_available()
         torch.manual_seed(7)
         W = (torch.randn(4096, 4096, device="mps", dtype=torch.float32) * 0.01).contiguous()
@@ -284,8 +284,10 @@ class TestPyTorchMPSInterop:
 
 
 class TestMLXInterop:
-    @pytest.mark.parametrize("dtype,mx_dtype", [("uint8", mx.uint8), ("float16", mx.float16), ("float32", mx.float32)])
-    def test_mlx_from_dlpack_accuracy(self, h264_bpyramid_path: Path, dtype: str, mx_dtype):
+    @pytest.mark.parametrize("dtype", ["uint8", "float16", "float32"])
+    def test_mlx_from_dlpack_accuracy(self, h264_bpyramid_path: Path, dtype: str):
+        mx = pytest.importorskip("mlx.core")
+        mx_dtype = getattr(mx, dtype)
         with metalcv.VideoReader(str(h264_bpyramid_path), device="raw") as vr:
             batch = vr.get_batch([0, 12, 24], resize=(128, 128), format="RGB", dtype=dtype, layout="HWC")
             np_ref = np.asarray(batch, copy=False).copy()
@@ -304,6 +306,7 @@ class TestMLXInterop:
         2. MLX background Metal completion handler calling DLManagedTensor.deleter NEVER deadlocks GIL.
         3. Full pool reclamation after mx.eval + del.
         """
+        mx = pytest.importorskip("mlx.core")
         gc.collect()
         stats_start = metalcv.pool_stats()
 
@@ -351,3 +354,148 @@ class TestMLXInterop:
         assert stats_end.reclaimed_count > stats_start.reclaimed_count, (
             f"Expected pool reclamation after MLX release: start={stats_start}, end={stats_end}"
         )
+
+
+class TestDLPackEdgeCases:
+    def test_dlpack_copy_true_max_version_and_invalid_args(self, h264_bpyramid_path: Path):
+        with metalcv.VideoReader(str(h264_bpyramid_path), device="raw") as vr:
+            batch = vr.get_batch([0, 5], resize=(64, 64), format="RGB", dtype="float32", layout="HWC")
+            orig_ptr = batch._debug_cpu_ptr()
+
+            # 1. copy=True allocates an independent buffer and isolates mutations
+            copied = np.from_dlpack(batch, device="cpu", copy=True)
+            assert copied.__array_interface__["data"][0] != orig_ptr
+            np.testing.assert_array_equal(copied, batch.numpy())
+            copied[0, 0, 0, 0] = -999.0
+            assert float(batch.numpy()[0, 0, 0, 0]) != -999.0
+            del copied
+
+            # 2. max_version=(0, 8) yields legacy "dltensor" capsule, (1, 0) yields "dltensor_versioned"
+            import ctypes
+            pyapi = ctypes.pythonapi
+            pyapi.PyCapsule_GetName.restype = ctypes.c_char_p
+            pyapi.PyCapsule_GetName.argtypes = [ctypes.py_object]
+
+            cap_v0 = batch.__dlpack__(max_version=(0, 8), dl_device=(1, 0))
+            assert pyapi.PyCapsule_GetName(cap_v0) == b"dltensor"
+            del cap_v0
+
+            cap_v1 = batch.__dlpack__(max_version=(1, 0), dl_device=(8, 0))
+            assert pyapi.PyCapsule_GetName(cap_v1) == b"dltensor_versioned"
+            del cap_v1
+
+            # 3. Invalid max_version & invalid dl_device raise appropriate errors
+            with pytest.raises(ValueError):
+                batch.__dlpack__(max_version=(-1, 0))
+            with pytest.raises(ValueError):
+                batch.__dlpack__(max_version=(1,))
+            with pytest.raises(BufferError):
+                batch.__dlpack__(dl_device=(2, 0))  # kDLCUDA unsupported
+            with pytest.raises(BufferError):
+                batch.__dlpack__(dl_device=(1, 1))  # non-zero device_id unsupported
+            with pytest.raises(BufferError):
+                batch.__dlpack__(dl_device=(1,))
+
+            assert batch._debug_dlpack_refcount() == 0
+            del batch
+        gc.collect()
+        assert metalcv.pool_stats().active_slots == 0
+
+    def test_empty_batch_dlpack_exports(self, h264_bpyramid_path: Path):
+        with metalcv.VideoReader(str(h264_bpyramid_path), device="raw") as vr:
+            empty_b = vr.get_batch([], resize=(64, 64), format="RGB", dtype="float32", layout="HWC")
+            assert len(empty_b) == 0
+            assert empty_b.shape == (0, 64, 64, 3)
+
+            arr = empty_b.numpy()
+            assert arr.shape == (0, 64, 64, 3) and arr.dtype == np.float32
+            del arr
+
+            try:
+                import torch
+                if torch.backends.mps.is_available():
+                    t_mps = empty_b.mps()
+                    assert tuple(t_mps.shape) == (0, 64, 64, 3) and t_mps.device.type == "mps"
+                    del t_mps
+            except ImportError:
+                pass
+
+            try:
+                import mlx.core as mx
+                m = empty_b.mlx()
+                assert tuple(m.shape) == (0, 64, 64, 3)
+                del m
+            except ImportError:
+                pass
+
+            del empty_b
+        gc.collect()
+        assert metalcv.pool_stats().active_slots == 0
+
+    def test_batch_slicing_preserves_batch_type_metadata_and_exports(self, h264_bpyramid_path: Path):
+        torch = pytest.importorskip("torch")
+        mx = pytest.importorskip("mlx.core")
+
+        with metalcv.VideoReader(str(h264_bpyramid_path), device="raw") as vr:
+            batch = vr.get_batch(
+                [0, 5, 10, 15, 20], resize=(64, 64), format="RGB", dtype="float32", layout="NCHW"
+            )
+            full_np = batch.numpy().copy()
+            orig_slot_id = batch._debug_slot_id()
+
+            # Contiguous slices stay zero-copy on the same BufferSlot
+            s_tail = batch[1:]
+            assert isinstance(s_tail, metalcv.Batch)
+            assert s_tail.shape == (4, 3, 64, 64)
+            assert s_tail.device == batch.device
+            assert s_tail.format == batch.format
+            assert s_tail.layout == batch.layout
+            assert s_tail.dtype == batch.dtype
+            assert s_tail._debug_slot_id() == orig_slot_id
+            np.testing.assert_allclose(s_tail.asnumpy(), full_np[1:], atol=1e-6)
+            np.testing.assert_allclose(s_tail.mps().cpu().numpy(), full_np[1:], atol=1e-6)
+            np.testing.assert_allclose(s_tail.torch("cpu").numpy(), full_np[1:], atol=1e-6)
+            np.testing.assert_allclose(np.array(s_tail.mlx()), full_np[1:], atol=1e-6)
+
+            s_head = batch[:2]
+            assert isinstance(s_head, metalcv.Batch)
+            assert s_head._debug_slot_id() == orig_slot_id
+            np.testing.assert_allclose(s_head.numpy(), full_np[:2], atol=1e-6)
+
+            # Strided & reversed slices return contiguous metalcv.Batch supporting MLX/MPS
+            s_strided = batch[::2]
+            assert isinstance(s_strided, metalcv.Batch)
+            assert s_strided.shape == (3, 3, 64, 64)
+            np.testing.assert_allclose(s_strided.mps().cpu().numpy(), full_np[::2], atol=1e-6)
+            np.testing.assert_allclose(np.array(s_strided.mlx()), full_np[::2], atol=1e-6)
+
+            s_rev = batch[::-1]
+            assert isinstance(s_rev, metalcv.Batch)
+            assert s_rev.shape == (5, 3, 64, 64)
+            np.testing.assert_allclose(s_rev.mps().cpu().numpy(), full_np[::-1], atol=1e-6)
+            np.testing.assert_allclose(np.array(s_rev.mlx()), full_np[::-1], atol=1e-6)
+
+            # Empty slice
+            s_empty = batch[1:1]
+            assert isinstance(s_empty, metalcv.Batch)
+            assert s_empty.shape == (0, 3, 64, 64)
+            assert tuple(s_empty.mps().shape) == (0, 3, 64, 64)
+            assert tuple(s_empty.mlx().shape) == (0, 3, 64, 64)
+
+            # Strict torch() device validation
+            f0 = batch[0]
+            assert isinstance(f0, metalcv.Frame)
+            for bad_dev in ("cuda", "cuda:0", "mps:1", "tpu", "", 123):
+                with pytest.raises(ValueError):
+                    f0.torch(bad_dev)  # type: ignore[arg-type]
+                with pytest.raises(ValueError):
+                    batch.torch(bad_dev)  # type: ignore[arg-type]
+
+            assert f0.torch("mps").device.type == "mps"
+            assert f0.torch("cpu").device.type == "cpu"
+
+            del f0, s_tail, s_head, s_strided, s_rev, s_empty, batch
+        torch.mps.synchronize()
+        mx.synchronize()
+        gc.collect()
+        assert metalcv.pool_stats().active_slots == 0

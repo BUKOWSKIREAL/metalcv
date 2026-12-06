@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "metalcv/buffer_pool.hpp"
@@ -99,6 +100,8 @@ private:
 };
 
 // Pure C++ user-facing sequential video capture (cv::VideoCapture-style API).
+// Thread-safe for concurrent metadata/error queries and `release()` alongside `read()`/`seek()`;
+// concurrent `read()`/`seek()`/`open()` calls on the same instance are serialized internally.
 class VideoCapture {
 public:
     VideoCapture();
@@ -119,12 +122,15 @@ public:
     bool is_opened() const noexcept;
     bool read(Frame& out_frame);
     bool seek(int64_t frame_idx);
+    bool seek_msec(double msec);
     void release();
 
-    const VideoInfo& info() const;
-    const PreprocessConfig& config() const;
+    VideoInfo info() const;
+    PreprocessConfig config() const;
     int64_t current_frame_index() const noexcept;
-    const std::string& last_error() const noexcept;
+    double current_pos_msec() const noexcept;
+    std::pair<double, double> frame_timestamp(int64_t frame_idx) const;
+    std::string last_error() const;
 
 private:
     struct Impl;
@@ -132,6 +138,7 @@ private:
 };
 
 // Pure C++ user-facing random-access video reader (decord.VideoReader-style API).
+// Thread-safe for concurrent metadata/timestamp/error queries and serialized `get_batch()`/`close()`.
 class VideoReader {
 public:
     VideoReader();
@@ -149,8 +156,8 @@ public:
 
     bool is_opened() const noexcept;
     int64_t size() const noexcept;
-    const VideoInfo& info() const;
-    const PreprocessConfig& default_config() const;
+    VideoInfo info() const;
+    PreprocessConfig default_config() const;
 
     Batch get_batch(const std::vector<int64_t>& indices);
     Batch get_batch(const std::vector<int64_t>& indices, const PreprocessConfig& cfg);
@@ -158,8 +165,11 @@ public:
     Frame get_frame(int64_t index);
     Frame get_frame(int64_t index, const PreprocessConfig& cfg);
 
+    std::pair<double, double> frame_timestamp(int64_t index) const;
+    std::vector<std::pair<double, double>> frame_timestamps(const std::vector<int64_t>& indices) const;
+
     void close();
-    const std::string& last_error() const noexcept;
+    std::string last_error() const;
 
 private:
     struct Impl;

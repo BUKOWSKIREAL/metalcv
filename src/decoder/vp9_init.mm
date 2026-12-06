@@ -231,7 +231,10 @@ TrackFormatAnalysis analyze_video_track(AVAsset* asset,
     }
 
     bool is_10bit = false;
+    bool saw_explicit_bpc = false;
+    bool saw_explicit_codec_bitdepth = false;
     bool is_hdr_transfer = false;
+    bool is_dv = false;
     bool has_standard_primaries = false;
     bool has_standard_transfer = false;
     bool found_dv_profile = false;
@@ -313,9 +316,11 @@ TrackFormatAnalysis analyze_video_track(AVAsset* asset,
                 CFDictionaryGetValue(exts, kCMFormatDescriptionExtension_BitsPerComponent);
             if (bpc_val && CFGetTypeID(bpc_val) == CFNumberGetTypeID()) {
                 int bpc = 8;
-                if (CFNumberGetValue(static_cast<CFNumberRef>(bpc_val), kCFNumberIntType, &bpc) &&
-                    bpc >= 10) {
-                    is_10bit = true;
+                if (CFNumberGetValue(static_cast<CFNumberRef>(bpc_val), kCFNumberIntType, &bpc)) {
+                    saw_explicit_bpc = true;
+                    if (bpc >= 10) {
+                        is_10bit = true;
+                    }
                 }
             }
 
@@ -327,7 +332,6 @@ TrackFormatAnalysis analyze_video_track(AVAsset* asset,
                     cfstring_equals(transfer_val,
                                     kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ)) {
                     is_hdr_transfer = true;
-                    is_10bit = true;
                     has_standard_transfer = true;
                 } else if (cfstring_equals(transfer_val,
                                            kCMFormatDescriptionTransferFunction_ITU_R_709_2) ||
@@ -368,6 +372,7 @@ TrackFormatAnalysis analyze_video_track(AVAsset* asset,
                     const uint8_t* b = static_cast<const uint8_t*>(hvcc.bytes);
                     uint8_t profile_idc = b[1] & 0x1F;
                     uint8_t bit_depth_luma = static_cast<uint8_t>((b[17] & 0x07) + 8);
+                    saw_explicit_codec_bitdepth = true;
                     if (bit_depth_luma >= 10 || profile_idc == 2) {
                         is_10bit = true;
                     }
@@ -378,6 +383,7 @@ TrackFormatAnalysis analyze_video_track(AVAsset* asset,
                 if ([av1c isKindOfClass:[NSData class]] && av1c.length >= 3) {
                     const uint8_t* b = static_cast<const uint8_t*>(av1c.bytes);
                     // byte 2 bit 6: high_bitdepth
+                    saw_explicit_codec_bitdepth = true;
                     if ((b[2] & 0x40) != 0) {
                         is_10bit = true;
                     }
@@ -393,6 +399,7 @@ TrackFormatAnalysis analyze_video_track(AVAsset* asset,
                     if ((b[6] & 0x01u) != 0u) {
                         out.is_full_range = true;
                     }
+                    saw_explicit_codec_bitdepth = true;
                     if (profile == 2 || bit_depth >= 10) {
                         is_10bit = true;
                     }
@@ -420,12 +427,10 @@ TrackFormatAnalysis analyze_video_track(AVAsset* asset,
                             out.explicit_transfer_function =
                                 kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ;
                             is_hdr_transfer = true;
-                            is_10bit = true;
                         } else if (tc == 18) {
                             out.explicit_transfer_function =
                                 kCVImageBufferTransferFunction_ITU_R_2100_HLG;
                             is_hdr_transfer = true;
-                            is_10bit = true;
                         }
 
                         if (mc == 1) {
@@ -449,6 +454,7 @@ TrackFormatAnalysis analyze_video_track(AVAsset* asset,
                     const uint8_t* b = static_cast<const uint8_t*>(dvc.bytes);
                     dv_profile = static_cast<int>((b[2] >> 1) & 0x7F);
                     found_dv_profile = true;
+                    saw_explicit_codec_bitdepth = true;
                     is_10bit = true;
                 }
             }
@@ -494,15 +500,22 @@ TrackFormatAnalysis analyze_video_track(AVAsset* asset,
         }
     }
 
-    out.info.is_hdr_10bit = is_10bit || is_hdr_transfer;
+    is_dv = out.is_dolby_vision_profile5 || found_dv_profile || is_dolby_vision_fourcc(out.codec_fourcc);
+    if (is_hdr_transfer && !saw_explicit_bpc && !saw_explicit_codec_bitdepth) {
+        is_10bit = true;
+    }
+
+    out.info.is_10bit = is_10bit;
+    out.info.is_hdr = is_hdr_transfer || is_dv;
+    out.info.is_hdr_10bit = out.info.is_10bit && out.info.is_hdr;
 
     // Pixel format policy:
     // - Dolby Vision Profile 5 -> 32BGRA so Apple's pipeline handles proprietary IPT-PQ-C2 reshaping.
-    // - 10-bit HDR (HEVC Main10, AV1 10-bit, VP9 Profile 2, DV 8.4) -> P010 (x420 / xf20).
+    // - 10-bit (SDR or HDR: HEVC Main10, AV1 10-bit, VP9 Profile 2, DV 8.4) -> P010 (x420 / xf20).
     // - Standard 8-bit SDR -> NV12 (420v / 420f).
     if (out.is_dolby_vision_profile5) {
         out.preferred_pixel_format = kCVPixelFormatType_32BGRA;
-    } else if (out.info.is_hdr_10bit) {
+    } else if (out.info.is_10bit || out.info.is_hdr) {
         out.preferred_pixel_format = out.is_full_range
                                          ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
                                          : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;

@@ -1,21 +1,18 @@
 #!/usr/bin/env python3
-"""Reproducible Apple Silicon M4 Pro benchmark comparing metalcv vs OpenCV vs PyAV.
+"""Reproducible Apple Silicon benchmark comparing metalcv vs OpenCV vs PyAV.
 
 Default clip (generated once and cached under `<tempdir>/metalcv_bench_videos_v1`):
   - Realistic high-texture 4K (3840x2160) 8-bit BT.709 HEVC (~40 Mbps, 240 frames / 8s,
     GOP=60, bframes=3, complex moving texture + film grain noise).
   - Pass `--video /path/to/your_4k.mp4` to benchmark any custom clip.
 
-Workloads:
-  1. Sequential 4K HEVC -> 224x224 FP16 NCHW (ImageNet-normalized VLM/CLIP pipeline)
-  2. Sequential 4K HEVC -> 640x640 BGR24 HWC (detection / YOLO pipeline)
-  3. Random-access Cross-GOP get_batch(8) -> 224x224 FP16 NCHW (mlx-vlm / PyTorch MPS)
-
-Metrics:
-  - Throughput (fps or batches/s)
-  - Latency (ms/frame or ms/batch)
-  - Effective CPU cores used: (ru_utime + ru_stime) / wall_time
-  - Speedup vs OpenCV and vs PyAV
+Fairness invariants:
+  - Every comparison group matches BOTH reader lifecycle AND output device:
+      * Sequential workloads: every engine opens, decodes all frames, and closes inside the timer.
+      * Random-access get_batch(8) is reported separately for:
+          - Cold (open + first batch + close): measures end-to-end startup + indexing + decode.
+          - Warm (reused open reader): measures steady-state batch decoding throughput/latency.
+      * Output device is unified per group (NumPy vs NumPy, MLX vs -> MLX, PyTorch MPS vs -> MPS).
 
 Usage:
   .venv/bin/python benchmarks/bench_all.py [--video PATH] [--repeats 3]
@@ -100,8 +97,6 @@ def generate_realistic_4k_hevc(cache_dir: Path = BENCH_CACHE_DIR) -> Path:
         "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
     )
 
-    # Prefer Apple's fast hardware hevc_videotoolbox (~4s on M4 Pro, emits B-frames & ~40 Mbps),
-    # with automatic libx265 fallback.
     vt_cmd = [
         ffmpeg,
         "-y",
@@ -218,6 +213,25 @@ def _bench(fn: Callable[[], int], *, warmup: int = 1, repeats: int = 3) -> tuple
     return med_wall, med_cores, frames
 
 
+def _finalize_device_array(arr: np.ndarray, device: str) -> None:
+    """Transfer a NumPy array to the target device so baselines match metalcv's output device."""
+    if device == "numpy":
+        _ = arr.shape
+    elif device == "mlx" and mx is not None:
+        m = mx.array(arr)
+        mx.eval(m)
+    elif device == "mps" and torch is not None:
+        t = torch.from_numpy(arr).to("mps")
+        _ = t.shape
+
+
+def _sync_device(device: str) -> None:
+    if device == "mlx" and mx is not None:
+        mx.synchronize()
+    elif device == "mps" and torch is not None:
+        torch.mps.synchronize()
+
+
 # ---------------------------------------------------------------------------
 # Workload 1: 4K HEVC Sequential -> 224x224 FP16 NCHW (ImageNet normalized)
 # ---------------------------------------------------------------------------
@@ -240,14 +254,11 @@ def seq_224_metalcv(video_path: str, device: str) -> int:
             elif device == "mps" and torch is not None:
                 _ = frame.shape
             n += 1
-    if device == "mps" and torch is not None:
-        torch.mps.synchronize()
-    elif device == "mlx" and mx is not None:
-        mx.synchronize()
+    _sync_device(device)
     return n
 
 
-def seq_224_cv2(video_path: str) -> int:
+def seq_224_cv2(video_path: str, device: str) -> int:
     cap = cv2.VideoCapture(video_path)
     n = 0
     while True:
@@ -259,13 +270,14 @@ def seq_224_cv2(video_path: str) -> int:
         f32 = rgb.astype(np.float32) * (1.0 / 255.0)
         nchw = np.transpose(f32, (2, 0, 1))
         out = ((nchw - MEAN_NP) / STD_NP).astype(np.float16)
-        _ = out.shape
+        _finalize_device_array(out, device)
         n += 1
     cap.release()
+    _sync_device(device)
     return n
 
 
-def seq_224_pyav(video_path: str) -> int:
+def seq_224_pyav(video_path: str, device: str) -> int:
     n = 0
     with av.open(video_path) as container:
         stream = container.streams.video[0]
@@ -275,8 +287,9 @@ def seq_224_pyav(video_path: str) -> int:
             f32 = rgb.astype(np.float32) * (1.0 / 255.0)
             nchw = np.transpose(f32, (2, 0, 1))
             out = ((nchw - MEAN_NP) / STD_NP).astype(np.float16)
-            _ = out.shape
+            _finalize_device_array(out, device)
             n += 1
+    _sync_device(device)
     return n
 
 
@@ -327,10 +340,13 @@ def seq_640_pyav(video_path: str) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Workload 3: 4K HEVC Cross-GOP get_batch(8) -> 224x224 FP16 NCHW (mlx-vlm)
+# Workload 3: 4K HEVC Cross-GOP get_batch(8) -> 224x224 FP16 NCHW
+#   - Cold: open file + decode first batch + close (end-to-end)
+#   - Warm: reused open reader + decode batch (steady-state)
+#   - Matched output device per group (numpy / mlx / mps)
 # ---------------------------------------------------------------------------
 
-def batch8_metalcv(vr: metalcv.VideoReader, indices: list[int], device: str) -> int:
+def _batch8_metalcv_on_reader(vr: metalcv.VideoReader, indices: list[int], device: str) -> int:
     out = vr.get_batch(
         indices,
         resize=(224, 224),
@@ -346,11 +362,17 @@ def batch8_metalcv(vr: metalcv.VideoReader, indices: list[int], device: str) -> 
         mx.synchronize()
     elif device == "mps" and torch is not None:
         torch.mps.synchronize()
+    else:
+        _ = out.shape
     return len(indices)
 
 
-def batch8_cv2(video_path: str, indices: list[int]) -> int:
-    cap = cv2.VideoCapture(video_path)
+def batch8_metalcv_cold(video_path: str, indices: list[int], device: str) -> int:
+    with metalcv.VideoReader(video_path) as vr:
+        return _batch8_metalcv_on_reader(vr, indices, device)
+
+
+def _batch8_cv2_on_cap(cap: cv2.VideoCapture, indices: list[int], device: str) -> int:
     frames = []
     for idx in indices:
         cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
@@ -362,38 +384,48 @@ def batch8_cv2(video_path: str, indices: list[int]) -> int:
         f32 = rgb.astype(np.float32) * (1.0 / 255.0)
         nchw = np.transpose(f32, (2, 0, 1))
         frames.append(((nchw - MEAN_NP) / STD_NP).astype(np.float16))
-    cap.release()
     batch = np.stack(frames, axis=0)
-    if mx is not None:
-        m = mx.array(batch)
-        mx.eval(m)
-        mx.synchronize()
+    _finalize_device_array(batch, device)
+    _sync_device(device)
     return len(indices)
 
 
-def batch8_pyav(video_path: str, indices: list[int]) -> int:
+def batch8_cv2_cold(video_path: str, indices: list[int], device: str) -> int:
+    cap = cv2.VideoCapture(video_path)
+    try:
+        return _batch8_cv2_on_cap(cap, indices, device)
+    finally:
+        cap.release()
+
+
+def _batch8_pyav_on_container(container: av.container.InputContainer, indices: list[int], device: str) -> int:
+    stream = container.streams.video[0]
     target_set = set(indices)
     max_idx = max(indices)
     decoded: dict[int, np.ndarray] = {}
-    with av.open(video_path) as container:
-        stream = container.streams.video[0]
-        stream.thread_type = "AUTO"
-        for idx, frame in enumerate(container.decode(stream)):
-            if idx in target_set:
-                rgb = frame.reformat(width=224, height=224, format="rgb24").to_ndarray()
-                f32 = rgb.astype(np.float32) * (1.0 / 255.0)
-                nchw = np.transpose(f32, (2, 0, 1))
-                decoded[idx] = ((nchw - MEAN_NP) / STD_NP).astype(np.float16)
-                if len(decoded) == len(target_set):
-                    break
-            if idx >= max_idx:
+    container.seek(0)
+    for idx, frame in enumerate(container.decode(stream)):
+        if idx in target_set:
+            rgb = frame.reformat(width=224, height=224, format="rgb24").to_ndarray()
+            f32 = rgb.astype(np.float32) * (1.0 / 255.0)
+            nchw = np.transpose(f32, (2, 0, 1))
+            decoded[idx] = ((nchw - MEAN_NP) / STD_NP).astype(np.float16)
+            if len(decoded) == len(target_set):
                 break
+        if idx >= max_idx:
+            break
+    if len(decoded) != len(target_set):
+        raise RuntimeError(f"PyAV decoded only {len(decoded)}/{len(target_set)} requested frames")
     batch = np.stack([decoded[i] for i in indices], axis=0)
-    if mx is not None:
-        m = mx.array(batch)
-        mx.eval(m)
-        mx.synchronize()
+    _finalize_device_array(batch, device)
+    _sync_device(device)
     return len(indices)
+
+
+def batch8_pyav_cold(video_path: str, indices: list[int], device: str) -> int:
+    with av.open(video_path) as container:
+        container.streams.video[0].thread_type = "AUTO"
+        return _batch8_pyav_on_container(container, indices, device)
 
 
 def print_markdown_table(results: List[BenchResult]) -> None:
@@ -438,7 +470,7 @@ def main() -> None:
     size_bytes = video_path.stat().st_size
     bitrate_mbps = (size_bytes * 8.0 / info.duration_sec / 1e6) if info.duration_sec > 0 else 0.0
 
-    print("## metalcv M4 Pro Benchmark")
+    print("## metalcv Apple Silicon Benchmark")
     print(f"- **Hardware**: {_hw_summary()}")
     print(
         f"- **Video**: `{video_path.name}` ({info.width}x{info.height}, {info.codec}, "
@@ -446,57 +478,93 @@ def main() -> None:
     )
     print(f"- **Codecs HW**: {metalcv.probe_codecs()}")
     print("- **CPU Cores**: `(ru_utime + ru_stime) / wall_time` (lower = more CPU left free for training/inference)")
+    print("- **Fairness**: Every comparison group uses the exact same reader lifecycle (cold vs warm) and output device.")
 
     results: List[BenchResult] = []
+    devices: list[tuple[str, str]] = [("numpy", "numpy")]
+    if mx is not None:
+        devices.append(("mlx", "mlx"))
+    if torch is not None and torch.backends.mps.is_available():
+        devices.append(("mps", "torch.mps"))
 
-    # 1. Sequential 4K -> 224x224 FP16 NCHW (normalized)
-    w1 = "4K HEVC Seq -> 224x224 FP16 NCHW"
-    for label, dev in [
-        ("metalcv (numpy)", "numpy"),
-        *([("metalcv (mlx)", "mlx")] if mx is not None else []),
-        *([("metalcv (torch.mps)", "mps")] if (torch is not None and torch.backends.mps.is_available()) else []),
-    ]:
+    # 1. Sequential 4K -> 224x224 FP16 NCHW (unified output device per group)
+    for dev, dev_lbl in devices:
+        w = f"4K HEVC Seq -> 224x224 FP16 NCHW ({dev_lbl})"
         t, c, n = _bench(lambda d=dev: seq_224_metalcv(video_str, d), warmup=1, repeats=args.repeats)
-        results.append(BenchResult(w1, label, t, c, n))
+        results.append(BenchResult(w, f"metalcv ({dev_lbl})", t, c, n))
 
-    t, c, n = _bench(lambda: seq_224_cv2(video_str), warmup=1, repeats=args.repeats)
-    results.append(BenchResult(w1, "OpenCV (cv2)", t, c, n))
+        t, c, n = _bench(lambda d=dev: seq_224_cv2(video_str, d), warmup=1, repeats=args.repeats)
+        results.append(BenchResult(w, f"OpenCV ({dev_lbl})", t, c, n))
 
-    t, c, n = _bench(lambda: seq_224_pyav(video_str), warmup=1, repeats=args.repeats)
-    results.append(BenchResult(w1, "PyAV (FFmpeg)", t, c, n))
+        t, c, n = _bench(lambda d=dev: seq_224_pyav(video_str, d), warmup=1, repeats=args.repeats)
+        results.append(BenchResult(w, f"PyAV ({dev_lbl})", t, c, n))
 
-    # 2. Sequential 4K -> 640x640 BGR24 HWC
-    w2 = "4K HEVC Seq -> 640x640 BGR24 HWC"
+    # 2. Sequential 4K -> 640x640 BGR24 HWC (NumPy)
+    w2 = "4K HEVC Seq -> 640x640 BGR24 HWC (numpy)"
     t, c, n = _bench(lambda: seq_640_metalcv(video_str), warmup=1, repeats=args.repeats)
     results.append(BenchResult(w2, "metalcv (numpy)", t, c, n))
 
     t, c, n = _bench(lambda: seq_640_cv2(video_str), warmup=1, repeats=args.repeats)
-    results.append(BenchResult(w2, "OpenCV (cv2)", t, c, n))
+    results.append(BenchResult(w2, "OpenCV (numpy)", t, c, n))
 
     t, c, n = _bench(lambda: seq_640_pyav(video_str), warmup=1, repeats=args.repeats)
-    results.append(BenchResult(w2, "PyAV (FFmpeg)", t, c, n))
+    results.append(BenchResult(w2, "PyAV (numpy)", t, c, n))
 
-    # 3. Cross-GOP get_batch(8) -> 224x224 FP16 NCHW (mlx-vlm workload)
-    w3 = "4K HEVC Cross-GOP get_batch(8)"
+    # 3A. Cross-GOP get_batch(8) — COLD (open + first batch + close, unified output device)
     batch_indices = [int(i * (total_frames - 1) / 7) for i in range(8)]
-    with metalcv.VideoReader(video_str) as vr:
-        for label, dev in [
-            *([("metalcv (mlx)", "mlx")] if mx is not None else []),
-            *([("metalcv (torch.mps)", "mps")] if (torch is not None and torch.backends.mps.is_available()) else []),
-            ("metalcv (numpy)", "numpy"),
-        ]:
+    for dev, dev_lbl in devices:
+        w = f"4K HEVC get_batch(8) Cold: Open+Batch ({dev_lbl})"
+        t, c, n = _bench(
+            lambda d=dev: batch8_metalcv_cold(video_str, batch_indices, d),
+            warmup=1,
+            repeats=max(5, args.repeats),
+        )
+        results.append(BenchResult(w, f"metalcv ({dev_lbl})", t, c, n, is_batch=True))
+
+        t, c, n = _bench(
+            lambda d=dev: batch8_cv2_cold(video_str, batch_indices, d),
+            warmup=1,
+            repeats=args.repeats,
+        )
+        results.append(BenchResult(w, f"OpenCV ({dev_lbl})", t, c, n, is_batch=True))
+
+        t, c, n = _bench(
+            lambda d=dev: batch8_pyav_cold(video_str, batch_indices, d),
+            warmup=1,
+            repeats=args.repeats,
+        )
+        results.append(BenchResult(w, f"PyAV ({dev_lbl})", t, c, n, is_batch=True))
+
+    # 3B. Cross-GOP get_batch(8) — WARM (reused open reader, unified output device)
+    for dev, dev_lbl in devices:
+        w = f"4K HEVC get_batch(8) Warm: Reused Reader ({dev_lbl})"
+        with metalcv.VideoReader(video_str) as vr:
             t, c, n = _bench(
-                lambda d=dev: batch8_metalcv(vr, batch_indices, d),
+                lambda d=dev: _batch8_metalcv_on_reader(vr, batch_indices, d),
                 warmup=2,
                 repeats=max(5, args.repeats),
             )
-            results.append(BenchResult(w3, label, t, c, n, is_batch=True))
+            results.append(BenchResult(w, f"metalcv ({dev_lbl})", t, c, n, is_batch=True))
 
-    t, c, n = _bench(lambda: batch8_cv2(video_str, batch_indices), warmup=1, repeats=args.repeats)
-    results.append(BenchResult(w3, "OpenCV (cv2 seek)", t, c, n, is_batch=True))
+        cap = cv2.VideoCapture(video_str)
+        try:
+            t, c, n = _bench(
+                lambda d=dev: _batch8_cv2_on_cap(cap, batch_indices, d),
+                warmup=1,
+                repeats=args.repeats,
+            )
+            results.append(BenchResult(w, f"OpenCV ({dev_lbl})", t, c, n, is_batch=True))
+        finally:
+            cap.release()
 
-    t, c, n = _bench(lambda: batch8_pyav(video_str, batch_indices), warmup=1, repeats=args.repeats)
-    results.append(BenchResult(w3, "PyAV (FFmpeg)", t, c, n, is_batch=True))
+        with av.open(video_str) as container:
+            container.streams.video[0].thread_type = "AUTO"
+            t, c, n = _bench(
+                lambda d=dev: _batch8_pyav_on_container(container, batch_indices, d),
+                warmup=1,
+                repeats=args.repeats,
+            )
+            results.append(BenchResult(w, f"PyAV ({dev_lbl})", t, c, n, is_batch=True))
 
     print_markdown_table(results)
 

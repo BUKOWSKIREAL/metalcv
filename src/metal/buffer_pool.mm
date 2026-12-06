@@ -5,6 +5,7 @@
 #include "metalcv/buffer_pool.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <limits>
 #include <mutex>
@@ -85,12 +86,30 @@ int64_t BufferSlot::metal_retain_count() const noexcept {
 
 struct DualGateBufferPool::Impl {
     id<MTLDevice> device = nil;
+    size_t max_buffer_length = 0;
     mutable std::mutex mutex;
     std::vector<std::shared_ptr<BufferSlot>> slots;
     size_t soft_max_slots = 64;
+    size_t soft_max_idle_bytes = DualGateBufferPool::kDefaultSoftMaxIdleBytes;
+    std::atomic<size_t> total_bytes_approx{0};
+    std::atomic<size_t> total_slots_approx{0};
+    std::atomic<size_t> soft_max_idle_bytes_atomic{DualGateBufferPool::kDefaultSoftMaxIdleBytes};
+    std::atomic<size_t> soft_max_slots_atomic{64};
+    std::atomic<int32_t> debug_fail_next_allocs{0};
     uint64_t next_slot_id = 1;
     uint64_t reclaimed_count = 0;
     uint64_t allocated_count = 0;
+
+    void sync_approx_counters_locked() noexcept {
+        size_t total = 0;
+        for (const auto& s : slots) {
+            if (s) {
+                total += s->capacity_bytes();
+            }
+        }
+        total_bytes_approx.store(total, std::memory_order_release);
+        total_slots_approx.store(slots.size(), std::memory_order_release);
+    }
 
     // Try to find the best-fit reclaimable slot under `mutex`.
     // Returns index into `slots`, or `npos` if none eligible.
@@ -167,6 +186,7 @@ struct DualGateBufferPool::Impl {
                     ++i;
                 }
             }
+            sync_approx_counters_locked();
         }
     }
 
@@ -181,10 +201,114 @@ struct DualGateBufferPool::Impl {
                     slots[i]->capacity_bytes() < min_bytes) {
                     slots[i] = std::move(slots.back());
                     slots.pop_back();
+                    sync_approx_counters_locked();
                     return;
                 }
             }
         }
+    }
+
+    // Evict excess reclaimable idle slots when total idle bytes exceed soft_max_idle_bytes.
+    // Prioritizes evicting mismatched-size & largest buffers first so same-size consecutive
+    // workloads preserve reuse while mixed-resolution workloads promptly shed large idle blocks.
+    // Note: any slot already copied into a caller's shared_ptr has use_count() >= 2, so
+    // is_slot_reclaimable_locked() automatically protects it from eviction.
+    void evict_excess_idle_bytes_locked(size_t preferred_bytes) {
+        size_t idle_bytes = 0;
+        for (const auto& s : slots) {
+            if (is_slot_reclaimable_locked(s)) {
+                idle_bytes += s->capacity_bytes();
+            }
+        }
+        if (idle_bytes <= soft_max_idle_bytes) {
+            return;
+        }
+
+        struct Candidate {
+            size_t index;
+            size_t cap;
+            bool matches_preferred;
+        };
+        std::vector<Candidate> candidates;
+        candidates.reserve(slots.size());
+        for (size_t i = 0; i < slots.size(); ++i) {
+            if (is_slot_reclaimable_locked(slots[i])) {
+                const size_t cap = slots[i]->capacity_bytes();
+                candidates.push_back(Candidate{i, cap, preferred_bytes > 0 && cap == preferred_bytes});
+            }
+        }
+        std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+            if (a.matches_preferred != b.matches_preferred) {
+                return !a.matches_preferred;  // evict mismatched sizes first
+            }
+            return a.cap > b.cap;  // evict largest idle buffers first
+        });
+
+        std::vector<uint8_t> remove_mask(slots.size(), 0);
+        for (const Candidate& c : candidates) {
+            if (idle_bytes <= soft_max_idle_bytes) {
+                break;
+            }
+            remove_mask[c.index] = 1;
+            idle_bytes = (idle_bytes > c.cap) ? (idle_bytes - c.cap) : 0;
+        }
+
+        @autoreleasepool {
+            size_t write = 0;
+            for (size_t i = 0; i < slots.size(); ++i) {
+                if (!remove_mask[i]) {
+                    if (write != i) {
+                        slots[write] = std::move(slots[i]);
+                    }
+                    ++write;
+                }
+            }
+            slots.resize(write);
+            sync_approx_counters_locked();
+        }
+    }
+
+    void on_slot_released() noexcept {
+        // Lock-free fast path: skip locking when total pooled bytes and slots are within budget.
+        if (total_bytes_approx.load(std::memory_order_acquire) <=
+                soft_max_idle_bytes_atomic.load(std::memory_order_acquire) &&
+            total_slots_approx.load(std::memory_order_acquire) <=
+                soft_max_slots_atomic.load(std::memory_order_acquire)) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        evict_excess_idle_locked(std::numeric_limits<size_t>::max());
+        evict_excess_idle_bytes_locked(0);
+    }
+
+    struct PoolLease {
+        std::weak_ptr<Impl> pool;
+        std::shared_ptr<BufferSlot> slot;
+
+        PoolLease(std::weak_ptr<Impl> p, std::shared_ptr<BufferSlot> s) noexcept
+            : pool(std::move(p)), slot(std::move(s)) {}
+        PoolLease(const PoolLease&) = delete;
+        PoolLease& operator=(const PoolLease&) = delete;
+        PoolLease(PoolLease&&) = delete;
+        PoolLease& operator=(PoolLease&&) = delete;
+
+        ~PoolLease() {
+            // Drop the caller's BufferSlot refcount BEFORE checking/evicting in the pool so
+            // is_slot_reclaimable_locked() sees real_slot.use_count() == 1.
+            // Pure C++ / Obj-C only — NEVER touches Python or acquires the GIL.
+            slot.reset();
+            if (auto p = pool.lock()) {
+                p->on_slot_released();
+            }
+        }
+    };
+
+    static std::shared_ptr<BufferSlot> make_leased_slot(
+        const std::shared_ptr<Impl>& impl,
+        std::shared_ptr<BufferSlot> real_slot) {
+        BufferSlot* raw = real_slot.get();
+        auto lease = std::make_shared<PoolLease>(impl, std::move(real_slot));
+        return std::shared_ptr<BufferSlot>(std::move(lease), raw);
     }
 
     bool has_gpu_busy_only_slot_locked(size_t min_bytes) const noexcept {
@@ -197,14 +321,22 @@ struct DualGateBufferPool::Impl {
     }
 };
 
-DualGateBufferPool::DualGateBufferPool(void* mtl_device, size_t soft_max_slots)
-    : impl_(std::make_unique<Impl>()) {
+DualGateBufferPool::DualGateBufferPool(void* mtl_device,
+                                       size_t soft_max_slots,
+                                       size_t soft_max_idle_bytes)
+    : impl_(std::make_shared<Impl>()) {
     impl_->soft_max_slots = std::max<size_t>(soft_max_slots, 1);
+    impl_->soft_max_idle_bytes = soft_max_idle_bytes;
+    impl_->soft_max_slots_atomic.store(impl_->soft_max_slots, std::memory_order_relaxed);
+    impl_->soft_max_idle_bytes_atomic.store(impl_->soft_max_idle_bytes, std::memory_order_relaxed);
     @autoreleasepool {
         if (mtl_device != nullptr) {
             impl_->device = (__bridge id<MTLDevice>)mtl_device;
         } else {
             impl_->device = MTLCreateSystemDefaultDevice();
+        }
+        if (impl_->device != nil) {
+            impl_->max_buffer_length = static_cast<size_t>([impl_->device maxBufferLength]);
         }
     }
 }
@@ -214,6 +346,7 @@ DualGateBufferPool::~DualGateBufferPool() {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         @autoreleasepool {
             impl_->slots.clear();
+            impl_->sync_approx_counters_locked();
             impl_->device = nil;
         }
     }
@@ -227,7 +360,30 @@ DualGateBufferPool& DualGateBufferPool::shared() {
 std::shared_ptr<BufferSlot> DualGateBufferPool::acquire(size_t min_bytes) {
     constexpr size_t kNpos = std::numeric_limits<size_t>::max();
     const size_t required = std::max<size_t>(min_bytes, 1);
+    if (required > std::numeric_limits<size_t>::max() - (kApplePageSize - 1)) {
+        throw std::runtime_error(
+            "metalcv::DualGateBufferPool: requested allocation size overflows size_t");
+    }
     const size_t alloc_bytes = align_up_page(required);
+
+    {
+        int32_t expected = impl_->debug_fail_next_allocs.load(std::memory_order_acquire);
+        while (expected > 0) {
+            if (impl_->debug_fail_next_allocs.compare_exchange_weak(
+                    expected, expected - 1,
+                    std::memory_order_acq_rel, std::memory_order_acquire)) {
+                throw std::runtime_error(
+                    "metalcv::DualGateBufferPool: injected allocation failure for testing");
+            }
+        }
+    }
+
+    if (impl_->max_buffer_length > 0 && alloc_bytes > impl_->max_buffer_length) {
+        throw std::runtime_error(
+            "metalcv::DualGateBufferPool: requested " + std::to_string(alloc_bytes) +
+            " bytes exceeds MTLDevice.maxBufferLength (" +
+            std::to_string(impl_->max_buffer_length) + " bytes)");
+    }
 
     id<MTLDevice> device = nil;
     uint64_t new_slot_id = 0;
@@ -241,7 +397,9 @@ std::shared_ptr<BufferSlot> DualGateBufferPool::acquire(size_t min_bytes) {
             std::shared_ptr<BufferSlot> reused = impl_->slots[idx];
             impl_->reclaimed_count++;
             impl_->evict_excess_idle_locked(idx);
-            return reused;
+            impl_->evict_excess_idle_bytes_locked(alloc_bytes);
+            lock.unlock();
+            return Impl::make_leased_slot(impl_, std::move(reused));
         }
 
         // If at or above soft cap and there are GPU-in-flight-only slots (already released by
@@ -262,7 +420,9 @@ std::shared_ptr<BufferSlot> DualGateBufferPool::acquire(size_t min_bytes) {
                     std::shared_ptr<BufferSlot> reused = impl_->slots[idx];
                     impl_->reclaimed_count++;
                     impl_->evict_excess_idle_locked(idx);
-                    return reused;
+                    impl_->evict_excess_idle_bytes_locked(alloc_bytes);
+                    lock.unlock();
+                    return Impl::make_leased_slot(impl_, std::move(reused));
                 }
                 if (!impl_->has_gpu_busy_only_slot_locked(required)) {
                     break;
@@ -270,8 +430,10 @@ std::shared_ptr<BufferSlot> DualGateBufferPool::acquire(size_t min_bytes) {
             }
         }
 
-        // Evict one undersized idle slot if we're at cap before allocating a larger one.
+        // Evict one undersized idle slot if we're at cap, and enforce idle byte budget before
+        // allocating a fresh MTLBuffer (reclaims stale oversized buffers on resolution switches).
         impl_->evict_one_undersized_idle_locked(required);
+        impl_->evict_excess_idle_bytes_locked(alloc_bytes);
 
         device = impl_->device;
         new_slot_id = impl_->next_slot_id++;
@@ -305,9 +467,10 @@ std::shared_ptr<BufferSlot> DualGateBufferPool::acquire(size_t min_bytes) {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         impl_->slots.push_back(slot);
         impl_->allocated_count++;
+        impl_->sync_approx_counters_locked();
     }
 
-    return slot;
+    return Impl::make_leased_slot(impl_, std::move(slot));
 }
 
 PoolStats DualGateBufferPool::stats() const {
@@ -319,7 +482,9 @@ PoolStats DualGateBufferPool::stats() const {
     for (const auto& s : impl_->slots) {
         if (!s) continue;
         st.total_bytes += s->capacity_bytes();
-        if (!is_slot_reclaimable_locked(s)) {
+        if (is_slot_reclaimable_locked(s)) {
+            st.idle_bytes += s->capacity_bytes();
+        } else {
             st.active_slots++;
         }
     }
@@ -336,17 +501,41 @@ void DualGateBufferPool::trim() {
                 return is_slot_reclaimable_locked(s);
             });
         impl_->slots.erase(it, impl_->slots.end());
+        impl_->sync_approx_counters_locked();
     }
 }
 
 void DualGateBufferPool::set_soft_max_slots(size_t max_slots) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->soft_max_slots = std::max<size_t>(max_slots, 1);
+    impl_->soft_max_slots_atomic.store(impl_->soft_max_slots, std::memory_order_release);
+    impl_->evict_excess_idle_locked(std::numeric_limits<size_t>::max());
 }
 
 size_t DualGateBufferPool::soft_max_slots() const noexcept {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->soft_max_slots;
+}
+
+void DualGateBufferPool::set_soft_max_idle_bytes(size_t max_idle_bytes) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->soft_max_idle_bytes = max_idle_bytes;
+    impl_->soft_max_idle_bytes_atomic.store(max_idle_bytes, std::memory_order_release);
+    impl_->evict_excess_idle_bytes_locked(0);
+}
+
+size_t DualGateBufferPool::soft_max_idle_bytes() const noexcept {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->soft_max_idle_bytes;
+}
+
+size_t DualGateBufferPool::max_buffer_bytes() const noexcept {
+    return impl_ ? impl_->max_buffer_length : 0;
+}
+
+void DualGateBufferPool::debug_set_fail_next_allocs(int32_t count) noexcept {
+    if (!impl_) return;
+    impl_->debug_fail_next_allocs.store(count > 0 ? count : 0, std::memory_order_release);
 }
 
 }  // namespace metalcv

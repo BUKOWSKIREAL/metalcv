@@ -300,6 +300,37 @@ struct MetalProcessor::Impl {
     std::mutex wait_mutex;
     std::condition_variable wait_cv;
 
+    // Asynchronous GPU error tracking (populated only when a command buffer fails).
+    std::atomic<uint64_t> error_count{0};
+    std::mutex error_mutex;
+    std::unordered_map<uint64_t, std::string> failed_tickets;
+    std::atomic<int32_t> inject_error_count{0};
+    std::string inject_error_msg = "Injected Metal command buffer error";
+
+    void record_ticket_error(uint64_t ticket, std::string msg) {
+        std::lock_guard<std::mutex> lk(error_mutex);
+        if (failed_tickets.size() >= 256u) {
+            auto oldest = failed_tickets.begin();
+            for (auto it = failed_tickets.begin(); it != failed_tickets.end(); ++it) {
+                if (it->first < oldest->first) {
+                    oldest = it;
+                }
+            }
+            if (oldest != failed_tickets.end()) {
+                failed_tickets.erase(oldest);
+                if (error_count.load(std::memory_order_relaxed) > 0) {
+                    error_count.fetch_sub(1, std::memory_order_release);
+                }
+            }
+        }
+        auto [it, inserted] = failed_tickets.emplace(ticket, std::move(msg));
+        if (inserted) {
+            error_count.fetch_add(1, std::memory_order_release);
+        } else {
+            it->second = std::move(msg);
+        }
+    }
+
     Impl() {
         for (auto& slot : completed_ring) {
             slot.store(0, std::memory_order_relaxed);
@@ -507,7 +538,42 @@ uint64_t MetalProcessor::enqueue_frame(void* cv_pixel_buffer,
                                        BufferSlot& dst_slot,
                                        size_t dst_elem_offset,
                                        void* sample_buffer_to_retain_until_complete) {
+    return enqueue_frame_internal(
+        cv_pixel_buffer,
+        cfg,
+        dst_slot,
+        dst_slot.weak_from_this().lock(),
+        dst_elem_offset,
+        sample_buffer_to_retain_until_complete);
+}
+
+uint64_t MetalProcessor::enqueue_frame(void* cv_pixel_buffer,
+                                       const PreprocessConfig& cfg,
+                                       const std::shared_ptr<BufferSlot>& dst_slot,
+                                       size_t dst_elem_offset,
+                                       void* sample_buffer_to_retain_until_complete) {
+    if (!dst_slot) {
+        return 0;
+    }
+    return enqueue_frame_internal(
+        cv_pixel_buffer,
+        cfg,
+        *dst_slot,
+        dst_slot,
+        dst_elem_offset,
+        sample_buffer_to_retain_until_complete);
+}
+
+uint64_t MetalProcessor::enqueue_frame_internal(void* cv_pixel_buffer,
+                                                const PreprocessConfig& cfg,
+                                                BufferSlot& dst_slot,
+                                                std::shared_ptr<BufferSlot> slot_keepalive,
+                                                size_t dst_elem_offset,
+                                                void* sample_buffer_to_retain_until_complete) {
     if (cv_pixel_buffer == nullptr || dst_slot.mtl_buffer_handle() == nullptr) {
+        return 0;
+    }
+    if (!validate_preprocess_config(cfg)) {
         return 0;
     }
     if (!is_initialized() && !init()) {
@@ -641,17 +707,24 @@ uint64_t MetalProcessor::enqueue_frame(void* cv_pixel_buffer,
     int32_t dst_w = 0;
     int32_t dst_h = 0;
     cfg.resolve_dimensions(oriented_w, oriented_h, dst_w, dst_h);
-    if (dst_w <= 0 || dst_h <= 0) {
+    if (dst_w <= 0 || dst_h <= 0 ||
+        dst_w > kMaxOutputDimension || dst_h > kMaxOutputDimension) {
         return 0;
     }
 
     // Validate destination MTLBuffer capacity before touching GPU memory.
-    const size_t frame_elems = cfg.frame_elements(dst_w, dst_h);
-    const size_t elem_bytes = dtype_size(cfg.dtype);
-    if (dst_elem_offset > (std::numeric_limits<size_t>::max() / elem_bytes) - frame_elems) {
+    size_t frame_elems = 0;
+    if (!cfg.try_frame_elements(dst_w, dst_h, frame_elems)) {
         return 0;
     }
-    const size_t required_bytes = (dst_elem_offset + frame_elems) * elem_bytes;
+    const size_t elem_bytes = dtype_size(cfg.dtype);
+    if (dst_elem_offset > std::numeric_limits<size_t>::max() - frame_elems) {
+        return 0;
+    }
+    size_t required_bytes = 0;
+    if (!checked_mul_size(dst_elem_offset + frame_elems, elem_bytes, required_bytes)) {
+        return 0;
+    }
     if (required_bytes > dst_slot.capacity_bytes()) {
         return 0;
     }
@@ -777,7 +850,8 @@ uint64_t MetalProcessor::enqueue_frame(void* cv_pixel_buffer,
     } else if (matrixRef != nullptr && CFEqual(matrixRef, kCVImageBufferYCbCrMatrix_SMPTE_240M_1995)) {
         selected_ycbcr = &kYCbCrSMPTE240M;
     } else {
-        if (is_10bit || is_bt2020_primaries || is_hlg || is_pq) {
+        if (is_bt2020_primaries || is_hlg || is_pq ||
+            (is_10bit && primariesRef == nullptr && transferRef == nullptr)) {
             selected_ycbcr = &kYCbCrBT2020;
             matrix_is_bt2020 = true;
         } else if (src_h >= 720 || src_w >= 1280) {
@@ -824,13 +898,12 @@ uint64_t MetalProcessor::enqueue_frame(void* cv_pixel_buffer,
     if (primariesRef != nullptr) CFRelease(primariesRef);
     if (transferRef != nullptr) CFRelease(transferRef);
 
-    // Normalization parameters.
+    // Normalization parameters (validated non-zero finite in validate_preprocess_config above).
     if (cfg.normalize.enabled) {
         u.normalize_enabled = 1u;
         for (int i = 0; i < 3; ++i) {
             u.norm_mean[i] = cfg.normalize.mean[i];
-            const float s = cfg.normalize.std[i];
-            u.norm_inv_std[i] = (std::fabs(s) > 1e-12f) ? (1.0f / s) : 1.0f;
+            u.norm_inv_std[i] = 1.0f / cfg.normalize.std[i];
         }
         u.norm_mean[3] = 0.0f;
         u.norm_inv_std[3] = 1.0f;
@@ -914,7 +987,7 @@ uint64_t MetalProcessor::enqueue_frame(void* cv_pixel_buffer,
     if (ticket > kTicketRingSize) {
         const uint64_t prev_ticket = ticket - kTicketRingSize;
         if (impl_->completed_ring[ring_idx].load(std::memory_order_acquire) < prev_ticket) {
-            wait_ticket(prev_ticket);
+            (void)wait_ticket(prev_ticket);
         }
     }
     impl_->in_flight_count.fetch_add(1, std::memory_order_acq_rel);
@@ -922,7 +995,6 @@ uint64_t MetalProcessor::enqueue_frame(void* cv_pixel_buffer,
     // Track in-flight GPU work and capture shared_ptr keepalive inline (no heap new/delete).
     dst_slot.begin_gpu_work();
     BufferSlot* slot_raw = &dst_slot;
-    std::shared_ptr<BufferSlot> slot_keepalive = dst_slot.weak_from_this().lock();
     Impl* impl_ptr = impl_.get();
 
     auto complete_ticket = [impl_ptr, ring_idx, ticket]() noexcept {
@@ -1001,7 +1073,6 @@ uint64_t MetalProcessor::enqueue_frame(void* cv_pixel_buffer,
         // Pure C++/CFRelease completion handler — NEVER touches Python or GIL!
         __block std::shared_ptr<BufferSlot> block_keepalive = std::move(slot_keepalive);
         [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull cb) {
-            (void)cb;
             if (yTexRef != nullptr) CFRelease(yTexRef);
             if (uvTexRef != nullptr) CFRelease(uvTexRef);
             if (retainedPB != nullptr) CFRelease(retainedPB);
@@ -1009,6 +1080,46 @@ uint64_t MetalProcessor::enqueue_frame(void* cv_pixel_buffer,
 
             slot_raw->end_gpu_work();
             block_keepalive.reset();
+
+            bool injected = false;
+            {
+                int32_t exp = impl_ptr->inject_error_count.load(std::memory_order_acquire);
+                while (exp > 0) {
+                    if (impl_ptr->inject_error_count.compare_exchange_weak(
+                            exp, exp - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                        injected = true;
+                        break;
+                    }
+                }
+            }
+
+            const MTLCommandBufferStatus cb_status = cb.status;
+            NSError* cb_err = cb.error;
+            if (injected || cb_status == MTLCommandBufferStatusError || cb_err != nil) {
+                std::string err_msg;
+                if (injected && cb_status != MTLCommandBufferStatusError && cb_err == nil) {
+                    std::lock_guard<std::mutex> elk(impl_ptr->error_mutex);
+                    err_msg = impl_ptr->inject_error_msg.empty()
+                                  ? "Injected Metal command buffer error"
+                                  : impl_ptr->inject_error_msg;
+                } else {
+                    err_msg = "Metal command buffer execution failed (status=" +
+                              std::to_string(static_cast<long>(cb_status)) + ")";
+                    if (cb_err != nil) {
+                        if (cb_err.localizedDescription != nil) {
+                            err_msg += ": ";
+                            err_msg += cb_err.localizedDescription.UTF8String;
+                        }
+                        if (cb_err.domain != nil) {
+                            err_msg += " [domain=";
+                            err_msg += cb_err.domain.UTF8String;
+                            err_msg += ", code=" +
+                                       std::to_string(static_cast<long>(cb_err.code)) + "]";
+                        }
+                    }
+                }
+                impl_ptr->record_ticket_error(ticket, std::move(err_msg));
+            }
 
             impl_ptr->completed_ring[ring_idx].store(ticket, std::memory_order_seq_cst);
             impl_ptr->in_flight_count.fetch_sub(1, std::memory_order_seq_cst);
@@ -1025,21 +1136,37 @@ uint64_t MetalProcessor::enqueue_frame(void* cv_pixel_buffer,
     return committed ? ticket : 0;
 }
 
-void MetalProcessor::wait_ticket(uint64_t ticket) {
+bool MetalProcessor::wait_ticket(uint64_t ticket, std::string* out_error) {
     if (ticket == 0 || !impl_) {
-        return;
+        return true;
     }
     const size_t ring_idx = static_cast<size_t>(ticket & kTicketRingMask);
     // Lock-free fast path (already completed on GPU).
-    if (impl_->completed_ring[ring_idx].load(std::memory_order_acquire) >= ticket) {
-        return;
+    if (impl_->completed_ring[ring_idx].load(std::memory_order_acquire) < ticket) {
+        std::unique_lock<std::mutex> lk(impl_->wait_mutex);
+        impl_->active_waiters.fetch_add(1, std::memory_order_seq_cst);
+        impl_->wait_cv.wait(lk, [&]() {
+            return impl_->completed_ring[ring_idx].load(std::memory_order_seq_cst) >= ticket;
+        });
+        impl_->active_waiters.fetch_sub(1, std::memory_order_release);
     }
-    std::unique_lock<std::mutex> lk(impl_->wait_mutex);
-    impl_->active_waiters.fetch_add(1, std::memory_order_seq_cst);
-    impl_->wait_cv.wait(lk, [&]() {
-        return impl_->completed_ring[ring_idx].load(std::memory_order_seq_cst) >= ticket;
-    });
-    impl_->active_waiters.fetch_sub(1, std::memory_order_release);
+
+    if (impl_->error_count.load(std::memory_order_acquire) == 0) {
+        return true;
+    }
+    std::lock_guard<std::mutex> elk(impl_->error_mutex);
+    auto it = impl_->failed_tickets.find(ticket);
+    if (it != impl_->failed_tickets.end()) {
+        if (out_error != nullptr) {
+            *out_error = it->second;
+        }
+        impl_->failed_tickets.erase(it);
+        if (impl_->error_count.load(std::memory_order_relaxed) > 0) {
+            impl_->error_count.fetch_sub(1, std::memory_order_release);
+        }
+        return false;
+    }
+    return true;
 }
 
 void MetalProcessor::wait_all() {
@@ -1057,6 +1184,17 @@ void MetalProcessor::flush_cache() {
     if (impl_->texture_cache != nullptr) {
         CVMetalTextureCacheFlush(impl_->texture_cache, 0);
     }
+}
+
+void MetalProcessor::debug_inject_completion_error(int32_t count, const std::string& message) {
+    if (!impl_) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> elk(impl_->error_mutex);
+        impl_->inject_error_msg = message;
+    }
+    impl_->inject_error_count.store(count > 0 ? count : 0, std::memory_order_release);
 }
 
 }  // namespace metalcv

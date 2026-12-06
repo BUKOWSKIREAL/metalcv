@@ -1,5 +1,6 @@
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -9,25 +10,6 @@
 #include "metalcv/metalcv.hpp"
 
 namespace metalcv {
-
-namespace {
-
-const VideoInfo& empty_video_info() {
-    static const VideoInfo kEmpty{};
-    return kEmpty;
-}
-
-const PreprocessConfig& empty_config() {
-    static const PreprocessConfig kEmpty{};
-    return kEmpty;
-}
-
-const std::string& empty_string() {
-    static const std::string kEmpty{};
-    return kEmpty;
-}
-
-}  // namespace
 
 // ---------------------------------------------------------------------------
 // VideoCapture (PIMPL facade over StreamDecoder)
@@ -82,26 +64,42 @@ bool VideoCapture::seek(int64_t frame_idx) {
     return impl_->decoder.seek_frame(frame_idx);
 }
 
+bool VideoCapture::seek_msec(double msec) {
+    if (!impl_) return false;
+    return impl_->decoder.seek_msec(msec);
+}
+
 void VideoCapture::release() {
     if (impl_) {
         impl_->decoder.close();
     }
 }
 
-const VideoInfo& VideoCapture::info() const {
-    return impl_ ? impl_->decoder.info() : empty_video_info();
+VideoInfo VideoCapture::info() const {
+    return impl_ ? impl_->decoder.info() : VideoInfo{};
 }
 
-const PreprocessConfig& VideoCapture::config() const {
-    return impl_ ? impl_->decoder.config() : empty_config();
+PreprocessConfig VideoCapture::config() const {
+    return impl_ ? impl_->decoder.config() : PreprocessConfig{};
 }
 
 int64_t VideoCapture::current_frame_index() const noexcept {
     return impl_ ? impl_->decoder.current_frame_index() : 0;
 }
 
-const std::string& VideoCapture::last_error() const noexcept {
-    return impl_ ? impl_->decoder.last_error() : empty_string();
+double VideoCapture::current_pos_msec() const noexcept {
+    return impl_ ? impl_->decoder.current_pos_msec() : 0.0;
+}
+
+std::pair<double, double> VideoCapture::frame_timestamp(int64_t frame_idx) const {
+    if (!impl_) {
+        throw std::runtime_error("VideoCapture is not opened");
+    }
+    return impl_->decoder.frame_timestamp(frame_idx);
+}
+
+std::string VideoCapture::last_error() const {
+    return impl_ ? impl_->decoder.last_error() : std::string{};
 }
 
 // ---------------------------------------------------------------------------
@@ -109,6 +107,7 @@ const std::string& VideoCapture::last_error() const noexcept {
 // ---------------------------------------------------------------------------
 struct VideoReader::Impl {
     RandomAccessDecoder decoder;
+    mutable std::mutex cfg_mutex;
     PreprocessConfig default_cfg{};
 };
 
@@ -124,10 +123,14 @@ VideoReader::VideoReader(VideoReader&&) noexcept = default;
 VideoReader& VideoReader::operator=(VideoReader&&) noexcept = default;
 
 bool VideoReader::open(const std::string& path, const PreprocessConfig& default_cfg) {
+    require_valid_preprocess_config(default_cfg);
     if (!impl_) {
         impl_ = std::make_unique<Impl>();
     }
-    impl_->default_cfg = default_cfg;
+    {
+        std::lock_guard<std::mutex> lk(impl_->cfg_mutex);
+        impl_->default_cfg = default_cfg;
+    }
     return impl_->decoder.open(path);
 }
 
@@ -139,19 +142,21 @@ int64_t VideoReader::size() const noexcept {
     return impl_ ? impl_->decoder.frame_count() : 0;
 }
 
-const VideoInfo& VideoReader::info() const {
-    return impl_ ? impl_->decoder.info() : empty_video_info();
+VideoInfo VideoReader::info() const {
+    return impl_ ? impl_->decoder.info() : VideoInfo{};
 }
 
-const PreprocessConfig& VideoReader::default_config() const {
-    return impl_ ? impl_->default_cfg : empty_config();
+PreprocessConfig VideoReader::default_config() const {
+    if (!impl_) return PreprocessConfig{};
+    std::lock_guard<std::mutex> lk(impl_->cfg_mutex);
+    return impl_->default_cfg;
 }
 
 Batch VideoReader::get_batch(const std::vector<int64_t>& indices) {
     if (!impl_) {
         throw std::runtime_error("VideoReader is not opened");
     }
-    return get_batch(indices, impl_->default_cfg);
+    return get_batch(indices, default_config());
 }
 
 Batch VideoReader::get_batch(const std::vector<int64_t>& indices, const PreprocessConfig& cfg) {
@@ -191,14 +196,29 @@ Frame VideoReader::get_frame(int64_t index, const PreprocessConfig& cfg) {
     return Frame(std::move(res.buffer), std::move(frame_desc));
 }
 
+std::pair<double, double> VideoReader::frame_timestamp(int64_t index) const {
+    if (!impl_) {
+        throw std::runtime_error("VideoReader is not opened");
+    }
+    return impl_->decoder.frame_timestamp(index);
+}
+
+std::vector<std::pair<double, double>> VideoReader::frame_timestamps(
+    const std::vector<int64_t>& indices) const {
+    if (!impl_) {
+        throw std::runtime_error("VideoReader is not opened");
+    }
+    return impl_->decoder.frame_timestamps(indices);
+}
+
 void VideoReader::close() {
     if (impl_) {
         impl_->decoder.close();
     }
 }
 
-const std::string& VideoReader::last_error() const noexcept {
-    return impl_ ? impl_->decoder.last_error() : empty_string();
+std::string VideoReader::last_error() const {
+    return impl_ ? impl_->decoder.last_error() : std::string{};
 }
 
 }  // namespace metalcv

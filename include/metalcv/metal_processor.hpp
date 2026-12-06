@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 
 #include "metalcv/buffer_pool.hpp"
 #include "metalcv/types.hpp"
@@ -58,18 +59,12 @@ public:
                            const PreprocessConfig& cfg,
                            const std::shared_ptr<BufferSlot>& dst_slot,
                            size_t dst_elem_offset = 0,
-                           void* sample_buffer_to_retain_until_complete = nullptr) {
-        if (!dst_slot) return 0;
-        return enqueue_frame(cv_pixel_buffer,
-                             cfg,
-                             *dst_slot,
-                             dst_elem_offset,
-                             sample_buffer_to_retain_until_complete);
-    }
+                           void* sample_buffer_to_retain_until_complete = nullptr);
 
     // Block until the command buffer corresponding to `ticket` has completed on the GPU.
-    // No-op if ticket == 0 or already completed.
-    void wait_ticket(uint64_t ticket);
+    // Returns true on success (or ticket == 0), or false if the command buffer failed
+    // (populating `out_error` if non-null).
+    bool wait_ticket(uint64_t ticket, std::string* out_error = nullptr);
 
     // Block until all previously enqueued tickets have completed on the GPU.
     void wait_all();
@@ -77,7 +72,19 @@ public:
     // Flush internal CVMetalTextureCache entries.
     void flush_cache();
 
+    // Internal test hook: inject an asynchronous command buffer completion error on the next
+    // `count` completed tickets (0 resets).
+    void debug_inject_completion_error(
+        int32_t count,
+        const std::string& message = "Injected Metal command buffer error");
+
 private:
+    uint64_t enqueue_frame_internal(void* cv_pixel_buffer,
+                                    const PreprocessConfig& cfg,
+                                    BufferSlot& dst_slot,
+                                    std::shared_ptr<BufferSlot> slot_keepalive,
+                                    size_t dst_elem_offset,
+                                    void* sample_buffer_to_retain_until_complete);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

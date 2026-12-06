@@ -58,7 +58,7 @@ struct PreprocessUniforms {
     float4 gamut_row1;
     float4 gamut_row2;
 
-    // Normalization parameters in output channel order (c0, c1, c2)
+    // Normalization parameters in RGB channel order (R, G, B); BGR swizzle occurs after normalization.
     float4 norm_mean;
     float4 norm_inv_std;
 };
@@ -325,16 +325,18 @@ inline float4 sample_bgra_pixel(
 // -----------------------------------------------------------------------------
 
 inline float4 format_and_normalize(float3 rgb, float alpha, constant PreprocessUniforms& u) {
-    float3 c = (kPixelFormat == 1u) ? rgb.bgr : rgb;
+    float3 c = rgb;
     if (kNormalize) {
         c = (c - u.norm_mean.xyz) * u.norm_inv_std.xyz;
+    }
+    if (kPixelFormat == 1u) {
+        c = c.bgr;
     }
     return float4(c, alpha);
 }
 
 inline uchar float_to_u8(float v) {
-    float scaled = kNormalize ? v : (v * 255.0f);
-    return uchar(clamp(floor(scaled + 0.5f), 0.0f, 255.0f));
+    return uchar(clamp(floor(v * 255.0f + 0.5f), 0.0f, 255.0f));
 }
 
 template <typename T>
